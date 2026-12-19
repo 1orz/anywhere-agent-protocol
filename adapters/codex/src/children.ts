@@ -21,7 +21,7 @@ export class Children {
   constructor(private rpc: CodexRpcLike, private engine: AapSessionEngine,
     private project: (raw: any[], previous: Turn[]) => Turn[],
     private map: (raw: any, seq: number, done: boolean) => TimelineItem | null,
-    private cancelPending: (parent: string, thread: string) => void) {}
+    private cancelPending: (parent: string, thread: string, removed?: boolean) => void) {}
 
   find(threadId: string) {
     const child = this.children.get(threadId);
@@ -29,11 +29,43 @@ export class Children {
         this.engine.getSlots(child.parent, ["timeline"]).some(slot => slot.id === child.slot.id)) return child;
   }
 
-  link(parent: string, turn: string, item: any) {
+  private readonly parents = new Map<string, string>();
+
+  /** Codex 0.179+ sends parentThreadId. Older versions nest it in the spawn source. */
+  recordParent(thread: any): boolean {
+    const id = thread?.id;
+    const parent = thread?.parentThreadId ?? thread?.source?.subAgent?.thread_spawn?.parent_thread_id;
+    if (typeof id !== "string" || !id || typeof parent !== "string" || !parent || parent === id) return false;
+    this.bind(id, parent);
+    return true;
+  }
+
+  private bind(id: string, parent: string) {
+    const old = this.find(id);
+    if (old && old.parent !== parent) {
+      this.forget(old.parent, old.slot.id);
+      this.engine.deleteSlot(old.parent, old.slot.id);
+    }
+    this.parents.set(id, parent);
+  }
+
+  owns(parent: string, id: string) {
+    return this.parents.get(id) === parent && this.find(id)?.parent === parent;
+  }
+
+  link(parent: string, turn: string, item: any, replay = false) {
+    if (item.senderThreadId && item.senderThreadId !== parent) return;
     const ids = item.type === "collabAgentToolCall" ? item.receiverThreadIds :
       item.type === "subAgentActivity" ? [item.agentThreadId] : [];
     for (const threadId of ids ?? []) {
       if (typeof threadId !== "string" || !threadId || threadId === parent) continue;
+      const owner = this.parents.get(threadId);
+      if (owner && owner !== parent) continue;
+      // Waiting for or messaging another thread never grants authority over its requests.
+      const spawned = item.tool === "spawnAgent" && item.senderThreadId === parent;
+      const liveChild = !replay && (!item.tool || item.tool === "spawnAgent");
+      if (!owner && (spawned || liveChild)) this.bind(threadId, parent);
+      if (!this.parents.has(threadId) && item.tool) continue;
       const slotId = "subagent:" + threadId;
       const id = "ref:" + threadId;
       let child = this.find(threadId);
@@ -63,7 +95,7 @@ export class Children {
   forget(parent: string, slot: string) {
     const child = this.children.get(slot.slice("subagent:".length));
     if (child && child.parent === parent && child.slot.id === slot) {
-      this.cancelPending(parent, child.threadId);
+      this.cancelPending(parent, child.threadId, true);
       this.children.delete(child.threadId);
     }
   }
@@ -198,10 +230,13 @@ export class Children {
     const { threadId, parent, slot } = child;
     // Reading an idle history must not take the server's writer lock.
     let result: any = await this.rpc.request("thread/read", { threadId, includeTurns: true });
+    this.recordParent(result.thread);
+    if (this.find(threadId) !== child) throw new AapError("not_found", "Child ownership changed");
     const status = result.thread?.turns?.at(-1)?.status;
-    if (!child.attached && (attach || status === "inProgress" || status === "running")) {
+    if (!child.attached && this.owns(parent, threadId) && (attach || status === "inProgress" || status === "running")) {
       try {
         result = await this.rpc.request("thread/resume", { threadId });
+        this.recordParent(result.thread);
         child.attached = true;
         child.readOnly = false;
       } catch { child.attached = false; child.readOnly = true; }
@@ -250,7 +285,7 @@ export class Children {
   async control(child: Child) {
     if (child.reading) await child.reading;
     await this.read(child, true);
-    if (!child.attached) throw new AapError("busy", "The child thread is read-only");
+    if (!child.attached || !this.owns(child.parent, child.threadId)) throw new AapError("busy", "The child thread is read-only");
     return child;
   }
 

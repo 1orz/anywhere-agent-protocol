@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 修复 Codex 分叉对话有时收到原对话子代理的审批和提问、已跳过的问题再次出现的问题。
+
 - Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
 - Pi 的思考等级会随模型变化。首次发送、后台重启或回退到空对话后，已选的模型、思考等级和自动压缩设置仍然有效，用量只统计当前分支。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
 - ACP 历史对话的设置不会再改变新对话的默认选项。修复创建时因配置延迟、选项已禁用或重复设置相同值而失败的问题。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）

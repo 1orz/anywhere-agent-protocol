@@ -1,5 +1,6 @@
 import { normalizeModels, resolveSelections, withCurrentModel } from "./selection-state.js";
 import { inactive, rejectedSteer, validTurnId } from "./turn-state.js";
+import { ForkHistory } from "./fork-history.js";
 import { Children } from "./children.js";
 import { Features, extraItem } from "./native-features.js";
 import { collaboration, userMessage } from "./desktop-items.js";
@@ -110,6 +111,8 @@ function isRawPathTitle(title: string, cwd?: string): boolean {
 export interface CodexAdapterOptions {
   /** Hosts opt in to one extra model sample for new unnamed sessions. Rechecked before applying the result. */
   shouldAutoTitle?: (sessionId: ID) => boolean;
+  /** Optional durable lineage for old servers that omit forkedFromId. */
+  forkParent?: (sessionId: ID) => ID | undefined;
   /** Hosts may persist local dismissals and accepted replies without saving any message content. */
   hasInteractionReceipt?: (sessionId: ID, interactionId: ID) => boolean;
   agentId?: string;
@@ -144,6 +147,7 @@ interface SessionState {
   autoTitle?: "pending" | "sampling";
   /** Notifications can share a stdio read with the turn/start response, before its promise resumes. */
   startingTurn?: Array<{ method: string; params: unknown }>;
+  history: ForkHistory;
   questions: AsyncQuestions;
   features: Features;
   threadId: string;
@@ -452,7 +456,7 @@ export class CodexAdapter implements AapHandler {
     }, desktop.idleMs) : spawnManaged());
     this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev),
       (raw, seq, done) => this.mapHistoryItem(raw, seq, done),
-      (parent, thread) => this.cancelPending(parent, "turn", thread));
+      (parent, thread, removed) => this.cancelPending(parent, removed ? "thread" : "turn", thread));
     if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
       const child = this.children.find(id);
       if (child) this.cancelPending(child.parent, "thread", id);
@@ -736,6 +740,7 @@ export class CodexAdapter implements AapHandler {
   protected handleServerRequest: ServerRequestHandler = (method, params, requestId) => {
     const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, any>;
     const child = this.children.find(p.threadId);
+    if (child && !this.children.owns(child.parent, p.threadId)) return Promise.resolve(this.cancelResult(method));
     const st = this.stateByThread(child?.parent ?? p.threadId);
     const known = [
       "item/commandExecution/requestApproval",
@@ -884,6 +889,9 @@ export class CodexAdapter implements AapHandler {
       throw new AapError("internal", `Interaction ${params.interaction_id} has no pending request`);
     }
     if (pending.sessionId !== st.id) throw new AapError("invalid_argument", `Interaction ${params.interaction_id} belongs to another session`);
+    if (pending.params.threadId !== st.id && !this.children.owns(st.id, pending.params.threadId)) {
+      throw new AapError("interaction_closed", "Child is no longer attached to this session");
+    }
     const interaction = this.engine.getInteraction(st.id, params.interaction_id);
     if (interaction && !interaction.actions.some((a) => a.id === params.action_id)) {
       throw new AapError("invalid_argument", `Unknown action: ${params.action_id}`);
@@ -1037,6 +1045,7 @@ export class CodexAdapter implements AapHandler {
     }
     if (method === "thread/started" && p.thread?.id) {
       const t = p.thread;
+      if (this.children.recordParent(t)) return;
       // The originator may still be awaiting its own start/fork response.
       setImmediate(() => {
         if (this.closed || this.states.has(t.id) || t.source?.subAgent || this.children.find(t.id)) return;
@@ -1371,7 +1380,7 @@ export class CodexAdapter implements AapHandler {
       void this.engine.upsertItem(st.id, turn, it, this.replay ? { silent: true } : undefined);
     const existing = this.engine.getItem(st.id, turn, id);
     const seq = existing?.seq ?? this.texts.get(id)?.seq ?? this.engine.allocateItemSeq(st.id, turn);
-    this.children.link(st.id, turn, item);
+    if (!st.history.inheritedItem(turn, item.id, false)) this.children.link(st.id, turn, item);
     const extra = extraItem(item, seq, done);
     if (extra) { upsert(extra); return; }
     if (done && ["plan", "fileChange", "mcpToolCall"].includes(item.type)) {
@@ -1604,10 +1613,12 @@ export class CodexAdapter implements AapHandler {
     lockedByOtherWriter = false,
     providerUnavailable = false,
   ): SessionState {
+    const history = new ForkHistory(id, this.options.forkParent);
     const st: SessionState = {
+      history,
       id,
       features: new Features(this.rpc, this.engine, id),
-      questions: new AsyncQuestions(this.engine, id, this.options.hasInteractionReceipt),
+      questions: new AsyncQuestions(this.engine, id, this.options.hasInteractionReceipt, history),
       threadId: exists ? id : "",
       cwd,
       providerUnavailable,
@@ -1636,6 +1647,7 @@ export class CodexAdapter implements AapHandler {
   protected applyThreadReadMeta(st: SessionState, thread: any): Partial<Session> {
     const patch: Partial<Session> = {};
     if (!thread || typeof thread !== "object") return patch;
+    st.history.observe(thread);
     if (typeof thread.cwd === "string" && thread.cwd) {
       st.cwd = canonicalCwd(thread.cwd);
       patch.cwd = st.cwd;
@@ -1656,6 +1668,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected applyResumeMeta(st: SessionState, res: ThreadResumeResult): void {
+    st.history.observe(res.thread);
     const cwd = res.cwd ?? res.thread?.cwd;
     if (typeof cwd === "string" && cwd) st.cwd = canonicalCwd(cwd);
     if (!st.model && typeof res.model === "string" && res.model) st.model = res.model;
@@ -1769,7 +1782,11 @@ export class CodexAdapter implements AapHandler {
     st.features.indexedEpoch = epoch;
     for (const turn of this.engine.getTurns(st.id)) for (const item of turn.items) {
       const ids = item.ext?.["codex/children"];
-      if (Array.isArray(ids)) this.children.link(st.id, turn.id, { id: item.id, type: "collabAgentToolCall", receiverThreadIds: ids });
+      if (!Array.isArray(ids) || st.history.inheritedItem(turn.id, item.id, true)) continue;
+      this.children.link(st.id, turn.id, {
+        id: item.id, type: "collabAgentToolCall", receiverThreadIds: ids,
+        senderThreadId: item.ext?.["codex/sender"], tool: item.ext?.["codex/tool"],
+      }, true);
     }
   }
 
@@ -1791,6 +1808,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected sessionFromThread(t: any, st: SessionState): Session {
+    st.history.observe(t);
     const createdAt = this.toIso(t.createdAt ?? t.created);
     const updatedAt = this.threadActivityIso(t) ?? createdAt;
     const cwd = t.cwd ? canonicalCwd(String(t.cwd)) : st.cwd;
@@ -1800,6 +1818,7 @@ export class CodexAdapter implements AapHandler {
       id: String(t.id),
       agent: this.agentRef(),
       native_session_id: String(t.id),
+      ...(t.forkedFromId && typeof t.forkedFromId === "string" ? { forked_from: { session_id: t.forkedFromId } } : {}),
       title: this.threadTitle(t, cwd, "Untitled"),
       cwd,
       ...(t.gitInfo?.branch ? { branch: String(t.gitInfo.branch) } : {}),
@@ -1936,7 +1955,7 @@ export class CodexAdapter implements AapHandler {
         do {
           const page = await this.requestThreadListPage(cursor);
           for (const t of page.data ?? []) {
-            if (t.source?.subAgent?.thread_spawn?.parent_thread_id || this.children.find(t.id)) continue;
+            if (this.children.recordParent(t) || this.children.find(t.id)) continue;
             seen += 1;
             const known = this.states.get(String(t.id));
             if (!known) {
@@ -2222,8 +2241,8 @@ export class CodexAdapter implements AapHandler {
       }
       this.engine.registerSession(this.sessionFromThread({ ...thread, id: sessionId, cwd: st.cwd }, st));
       if (Array.isArray(thread.turns)) {
-        this.replayTurns(st, thread.turns);
-        st.hydration = Promise.resolve();
+        st.hydration = Promise.resolve(st.history.prepare(this.rpc, thread.turns)).then(() => this.replayTurns(st, thread.turns));
+        await st.hydration;
       }
       return st;
     })().finally(() => {
@@ -2299,6 +2318,7 @@ export class CodexAdapter implements AapHandler {
     const source = this.engine.getSession(st.id);
     const title = params.title ?? `${source.title} (fork)`;
     const next = this.newState(forkedId, st.cwd, true, true);
+    next.history.setSource(st.id);
     next.model =
       st.providerUnavailable
         ? (typeof res.model === "string" && res.model ? res.model : undefined)
@@ -2471,6 +2491,7 @@ export class CodexAdapter implements AapHandler {
       const source = this.engine.getSession(st.id);
       const title = source.title;
       const next = this.newState(forkedId, st.cwd, true, true);
+      next.history.setSource(st.id);
       next.model = typeof res.model === "string" && res.model ? res.model : undefined;
       next.effort = typeof res.reasoningEffort === "string" && res.reasoningEffort ? res.reasoningEffort : undefined;
       const resolvedProvider = res.modelProvider ?? res.thread?.modelProvider ?? targetProvider;
@@ -2550,8 +2571,11 @@ export class CodexAdapter implements AapHandler {
     if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
     const events: NonNullable<SessionState["early"]> = [];
     st.early = events;
-    st.following = this.rpc.follow(st.threadId).catch(() => undefined).then((result?: ThreadResumeResult) => {
+    st.following = this.rpc.follow(st.threadId).catch(() => undefined).then(async (result?: ThreadResumeResult) => {
       if (st.early !== events || !result?.thread) return;
+      st.history.observe(result.thread);
+      if (Array.isArray(result.thread.turns)) await st.history.prepare(this.rpc, result.thread.turns);
+      if (st.early !== events) return;
       this.restoreDesktop(st, result);
       st.early = undefined;
       for (const event of events) this.onNotification(event.method, event.params);
@@ -2970,6 +2994,7 @@ export class CodexAdapter implements AapHandler {
         }
       }
 
+      if (rawTurns) await st.history.prepare(this.rpc, rawTurns);
       if (st.turn || st.compacting) {
         return { unlocked: false, changed: false };
       }
@@ -3085,6 +3110,7 @@ export class CodexAdapter implements AapHandler {
       }
     }
 
+    if (turns) await st.history.prepare(this.rpc, turns);
     if (st.turn) return;
     this.replayTurns(st, turns ?? []);
     const cur = this.engine.getSession(st.id);

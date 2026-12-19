@@ -24,6 +24,10 @@ export function collaboration(item: any, seq: number, done: boolean): TimelineIt
     id: item.id, seq, type: "tool", title: String(item.tool || "Agent"),
     kind: "other", status: item.status === "failed" ? "failed" : done || item.status === "completed" ? "completed" : "in_progress",
     input: { prompt: item.prompt, threads: item.receiverThreadIds, model: item.model },
-    output: item.agentsStates, ext: { "codex/children": item.receiverThreadIds },
+    output: item.agentsStates, ext: {
+      "codex/children": item.receiverThreadIds,
+      ...(item.senderThreadId ? { "codex/sender": item.senderThreadId } : {}),
+      ...(item.tool ? { "codex/tool": item.tool } : {}),
+    },
   };
 }
