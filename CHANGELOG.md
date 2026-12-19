@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- Codex 可通过实验性本机代理接入桌面端正在运行的对话，跟随输出、追加指令和处理审批。断线重连后可继续查看对话。修复停止后因迟到的工具结果而无法继续发送的问题，子代理也能恢复。新建对话会保留计划模式并按配置选择模型和思考强度，继续历史对话不会自动提高权限。回退到空对话会清除旧用量和子代理记录。桌面新对话和子代理输出可实时查看，排队的纯文本消息可以修改，队列顺序也可以调整。支持技能、代码审查、计划模式、桌面队列同步、子代理控制、后台终端管理、目标管理和回退对话历史，回退不会更改文件。其他客户端占用的对话仍可只读查看。子代理执行或等待审批时后台保持运行。提前发送队列消息时遇到原轮次结束，消息可在新轮次继续发送。（[#25](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/25)）
+
 - 宿主可以为 Codex 新对话开启首轮自动命名。生成标题会额外调用一次模型，并保留手动指定的名字。首轮极快返回时也能正确处理完成事件。（[046f32f1](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/046f32f1d76c2d1347006b808f5e0144252d50e1)）
 - Codex 压缩完成后会立即报告完成状态，即使当前任务还在继续。（[3bccf0b7](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/3bccf0b7bc854bfc1db3a339ad6c70cff23cf1d2)）
 - Codex 支持非阻塞提问，任务完成或重新打开对话后仍可补答。已处理的提问可以通过宿主保存的记录去重。（[476d0b4d](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/476d0b4d139999b854d48ff8d0b0e180a731a381)）

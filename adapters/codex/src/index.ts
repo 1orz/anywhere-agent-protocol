@@ -7,3 +7,5 @@ export {
   type CodexModelProviderSummary,
   type CodexProviderCatalog,
 } from "./mapper.js";
+export { connectBridge, type CodexBridgeEndpoint, type CodexDesktopOptions } from "./desktop.js";
+export { startCodexBridge, type CodexBridge } from "./bridge.js";

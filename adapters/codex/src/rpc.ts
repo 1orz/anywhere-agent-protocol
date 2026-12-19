@@ -1,3 +1,4 @@
+import type WebSocket from "ws";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as readline from "node:readline";
 
@@ -65,9 +66,15 @@ export class CodexRpc implements CodexRpcLike {
   private readonly listeners = new Set<NotificationHandler>();
   private readonly closeCallbacks = new Set<(reason: string) => void>();
   private serverRequestHandler: ServerRequestHandler | null = null;
-  private readonly child: ChildProcess;
+  private readonly child?: ChildProcess;
 
-  constructor(options: CodexRpcOptions = {}) {
+  constructor(options: CodexRpcOptions = {}, private readonly socket?: WebSocket) {
+    if (socket) {
+      socket.on("message", (data) => this.onLine(data.toString()));
+      socket.on("error", () => this.shutdown("Desktop transport failed"));
+      socket.on("close", () => this.shutdown("Desktop disconnected"));
+      return;
+    }
     const env = sanitizeChildEnv(process.env, options.env);
     const resolved = resolveWindowsSpawnCommand(options.executable ?? "codex", options.args ?? ["app-server"], { env });
     this.child = spawn(resolved.command, resolved.args, {
@@ -116,12 +123,19 @@ export class CodexRpc implements CodexRpcLike {
 
   close(): void {
     this.shutdown("closed");
-    if (!this.child.killed) killChildProcessTree(this.child);
+    this.socket?.terminate();
+    if (this.child && !this.child.killed) killChildProcessTree(this.child);
   }
 
   private write(message: Record<string, unknown>): void {
     if (this.closed) return;
-    this.child.stdin!.write(`${JSON.stringify(message)}\n`);
+    if (this.socket) {
+      this.socket.send(JSON.stringify(message), (err) => {
+        if (err) this.shutdown("Desktop delivery could not be confirmed");
+      });
+      return;
+    }
+    this.child!.stdin!.write(`${JSON.stringify(message)}\n`);
   }
 
   private onLine(line: string): void {

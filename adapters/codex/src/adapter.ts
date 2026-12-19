@@ -1,3 +1,9 @@
+import { normalizeModels, resolveSelections, withCurrentModel } from "./selection-state.js";
+import { inactive, rejectedSteer, validTurnId } from "./turn-state.js";
+import { Children } from "./children.js";
+import { Features, extraItem } from "./native-features.js";
+import { collaboration, userMessage } from "./desktop-items.js";
+import { DesktopRouter, connectBridge, type CodexDesktopOptions } from "./desktop.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { extname } from "node:path";
@@ -48,7 +54,6 @@ import {
 import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./async-questions.js";
 import {
   CODEX_LOCKED_REASON,
-  CODEX_MODES,
   CODEX_PROVIDER_UNAVAILABLE_REASON,
   buildCodexCapabilities,
   buildCodexCommands,
@@ -57,7 +62,7 @@ import {
   type CodexModelProviderSummary,
   type CodexProviderCatalog,
 } from "./mapper.js";
-import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
+import { CodexRpc, CodexRpcError, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
 const AA_ATTACHMENT_PREVIEW_RE =
   /@(?:\/|~\/|[A-Za-z]:[/\\])[^\r\n@]*?[/\\]attachments[/\\](?:[^/\\\s@]+[/\\])?[0-9a-z]{4,14}-[0-9a-f]{12}-((?:[^\s@]+?\.[A-Za-z0-9]{1,10})(?=\s|@|$|[^\x00-\x7F])|[^\s@]+)/gu;
@@ -112,6 +117,8 @@ export interface CodexAdapterOptions {
   defaultCwd?: string;
   codexExecutable?: string;
   codexArgs?: string[];
+  /** Opt in to loopback desktop routing. */
+  desktop?: CodexDesktopOptions;
   env?: NodeJS.ProcessEnv;
   onStderr?: (line: string) => void;
   /** Inject an RPC connection instead of spawning `codex app-server` (used by tests). */
@@ -138,6 +145,7 @@ interface SessionState {
   /** Notifications can share a stdio read with the turn/start response, before its promise resumes. */
   startingTurn?: Array<{ method: string; params: unknown }>;
   questions: AsyncQuestions;
+  features: Features;
   threadId: string;
   cwd: string;
   model?: string;
@@ -150,13 +158,21 @@ interface SessionState {
   modeOverridden?: boolean;
   exists: boolean;
   /** True while `codex app-server` has this thread loaded in memory; cleared on `thread/closed`, `notLoaded`, or eviction errors. */
+  following?: Promise<void>;
+  early?: Array<{ method: string; params: unknown }>;
+  steering?: Set<string>;
+  goal?: { objective: string; status: string } | null;
+  goalChecked?: boolean;
+  reverting?: boolean;
+  revertedToEmpty?: boolean;
+  noRevert?: boolean;
   resumed: boolean;
   /** True when another Codex process holds this thread's exclusive writer lock (read-only fallback via `thread/read`). */
   lockedByOtherWriter: boolean;
   resuming: Promise<ThreadResumeResult | null> | null;
   syncing: Promise<{ unlocked: boolean; changed: boolean }> | null;
   hydration: Promise<void> | null;
-  turn: { id: ID; interrupted: boolean } | null;
+  turn: { id: ID; interrupted: boolean; rejected?: boolean } | null;
   /** True from `thread/compact/start` until the compaction turn finishes (or fails/closes). */
   compacting: boolean;
   /** Context token count captured just before manual compaction, for `aa/compaction` delta display. */
@@ -194,15 +210,14 @@ function isRolloutMissingError(err: unknown): boolean {
   return msg.includes("no rollout found") || msg.includes("list_turns is not supported");
 }
 
-/** True when an older server or test fake does not implement `thread/resume` or `thread/read`. */
+/** Older servers may omit methods or return only a JSON-RPC error code. */
 function isMethodUnsupportedError(err: unknown): boolean {
   const msg = rpcErrorMessage(err).toLowerCase();
   return (
     msg.includes("method not found") ||
     msg.includes("unknown method") ||
     msg.includes("-32601") ||
-    msg.includes("no response queued for thread/resume") ||
-    msg.includes("no response queued for thread/read")
+    (err instanceof CodexRpcError && err.code === -32601)
   );
 }
 
@@ -330,7 +345,7 @@ function parseProviderCatalogFromConfig(config: Record<string, unknown> | undefi
 /** True when another Codex process (e.g. Codex Desktop or another CLI) holds this thread's exclusive writer lock. */
 function isThreadLockedError(err: unknown): boolean {
   const msg = rpcErrorMessage(err).toLowerCase();
-  if (msg.includes("already has an active writer") || msg.includes("active writer")) return true;
+  if (msg.includes("already has an active writer")) return true;
   if (err && typeof err === "object" && "data" in err) {
     const data = (err as { data?: unknown }).data;
     if (data && typeof data === "object" && (data as Record<string, unknown>).reason === "thread_active_writer") {
@@ -369,9 +384,14 @@ function turnsContentEqual(prev: readonly Turn[], next: readonly Turn[]): boolea
 /** The permission level a Codex config already sets, so a new session starts where the user's settings put it. */
 function modeFromConfig(config: Record<string, unknown> | undefined): string | undefined {
   if (!config) return undefined;
-  if (config.sandbox_mode === "danger-full-access" || config.approval_policy === "never") return "bypass";
+  if (config.sandbox_mode === "danger-full-access") return "bypass";
   if (config.approvals_reviewer === "auto_review") return "auto";
   return "default";
+}
+
+function higherAccess(previous: string, next: string) {
+  const levels = ["default", "auto", "bypass"];
+  return levels.indexOf(next) > levels.indexOf(previous);
 }
 
 function modeFromResume(res: ThreadResumeResult): string | undefined {
@@ -381,7 +401,7 @@ function modeFromResume(res: ThreadResumeResult): string | undefined {
       : typeof res.sandbox === "object" && res.sandbox !== null
         ? (res.sandbox as Record<string, unknown>).type
         : undefined;
-  if (sandboxType === "dangerFullAccess" || sandboxType === "danger-full-access" || res.approvalPolicy === "never") {
+  if (sandboxType === "dangerFullAccess" || sandboxType === "danger-full-access") {
     return "bypass";
   }
   if (res.approvalsReviewer === "auto_review") return "auto";
@@ -395,6 +415,7 @@ export class CodexAdapter implements AapHandler {
   protected readonly agentTitle: string;
   protected readonly defaultCwd: string;
   protected readonly rpc: CodexRpcLike;
+  private readonly children: Children;
   protected catalog: CodexCatalog | null = null;
   protected catalogInflight: Promise<CodexCatalog> | null = null;
   protected authState: { status: "authenticated" | "unauthenticated"; accountLabel?: string } | null = null;
@@ -411,15 +432,55 @@ export class CodexAdapter implements AapHandler {
     this.agentId = options.agentId ?? "codex";
     this.agentTitle = options.agentTitle ?? "Codex";
     this.defaultCwd = canonicalCwd(options.defaultCwd ?? process.cwd());
-    this.rpc =
-      options.rpc ??
-      new CodexRpc({
+    const spawnManaged = () => new CodexRpc({
         executable: options.codexExecutable,
         args: options.codexArgs,
         cwd: this.defaultCwd,
         env: options.env,
         onStderr: options.onStderr,
       });
+    const desktop = options.desktop;
+    this.rpc = options.rpc ?? (desktop ? new DesktopRouter({
+      desktop: async () => {
+        const endpoint = await desktop.endpoint();
+        return endpoint && connectBridge(endpoint);
+      },
+      managed: spawnManaged,
+    }, {
+      locked: isThreadLockedError,
+      busy: id => this.threadBusy(id),
+    }, desktop.idleMs) : spawnManaged());
+    this.children = new Children(this.rpc, this.engine, (raw, prev) => this.materializeRawTurns(raw, true, prev),
+      (raw, seq, done) => this.mapHistoryItem(raw, seq, done),
+      (parent, thread) => this.cancelPending(parent, "turn", thread));
+    if (this.rpc instanceof DesktopRouter) this.rpc.onLost((id) => {
+      const child = this.children.find(id);
+      if (child) this.cancelPending(child.parent, "thread", id);
+      this.children.invalidate(id);
+      const st = this.stateByThread(id);
+      if (!st) return;
+      st.resumed = false;
+      st.early = undefined;
+      st.goalChecked = false;
+      st.goal = undefined;
+      st.features.queueVersion++;
+      st.features.queue = undefined;
+      st.features.terminals = undefined;
+      st.features.loaded = undefined;
+      this.cancelPending(st.id);
+      if (st.turn || st.compacting) {
+        st.hydration = null;
+        if (st.turn) {
+          this.finishTurn(st, "error", {
+            code: "connection_lost", message: "Codex disconnected. Reconnect to check the result.", retryable: true,
+          }, false);
+        } else {
+          st.compacting = false;
+          st.pendingCompactTokensBefore = undefined;
+          this.syncHeader(st);
+        }
+      }
+    });
     this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
     this.rpc.onNotification(this.onNotification);
     this.rpc.onClose((reason) => {
@@ -528,7 +589,16 @@ export class CodexAdapter implements AapHandler {
     if (this.catalog) return this.catalog;
     if (this.catalogInflight) return this.catalogInflight;
     this.catalogInflight = (async () => {
-      const models = await this.rpc.request<{ data: unknown[] }>("model/list", {});
+      const rows: unknown[] = [];
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      do {
+        const page = await this.rpc.request<{ data: unknown[]; nextCursor?: string | null }>("model/list", cursor ? { cursor } : {});
+        rows.push(...page.data);
+        cursor = page.nextCursor ?? undefined;
+        if (cursor && seen.has(cursor)) throw new Error("Codex repeated a model cursor");
+        if (cursor) seen.add(cursor);
+      } while (cursor);
       const profiles = await this.rpc.request<{ data: unknown[] }>("permissionProfile/list", {});
       const [configRes] = await Promise.all([
         this.rpc
@@ -539,14 +609,8 @@ export class CodexAdapter implements AapHandler {
       const defaultMode = modeFromConfig(configRes?.config);
       await this.refreshProviderCatalog(configRes?.config);
       const catalog: CodexCatalog = {
-        models: (models.data ?? []).slice(0, 10).map((m: any) => ({
-          id: m.id ?? "unknown",
-          displayName: m.displayName ?? m.id ?? "Model",
-          description: m.description ?? "",
-          efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort ?? "medium"),
-          defaultEffort: m.defaultReasoningEffort ?? "medium",
-        })),
-        profiles: (profiles.data ?? []).slice(0, 10).map((p: any) => ({
+        ...normalizeModels(rows, configRes?.config),
+        profiles: (profiles.data ?? []).map((p: any) => ({
           id: p.id ?? "default",
           description: p.description ?? null,
           allowed: p.allowed !== false,
@@ -554,11 +618,11 @@ export class CodexAdapter implements AapHandler {
         ...(defaultMode ? { defaultMode } : {}),
       };
       this.catalog = catalog;
-      this.catalogInflight = null;
       this.syncAgentDescriptor();
       return catalog;
     })();
-    return this.catalogInflight;
+    try { return await this.catalogInflight; }
+    finally { this.catalogInflight = null; }
   }
 
   protected async refreshProviderCatalog(configFromRead?: Record<string, unknown>): Promise<CodexProviderCatalog | null> {
@@ -653,9 +717,11 @@ export class CodexAdapter implements AapHandler {
   }
 
   /** A non-blocking RPC remains answerable until Codex resolves it or the thread closes. */
-  protected cancelPending(sessionId?: ID, scope: "turn" | "thread" = "thread"): void {
+  protected cancelPending(sessionId?: ID, scope: "turn" | "thread" = "thread", threadId?: string): void {
     for (const [id, p] of [...this.pending.entries()]) {
       if (sessionId !== undefined && p.sessionId !== sessionId) continue;
+      if (threadId && threadId !== p.params.threadId) continue;
+      if (scope === "turn" && !threadId && this.children.find(p.params.threadId)) continue;
       if (scope === "turn" && p.method === "item/tool/requestUserInput" && p.params.isBlocking === false) continue;
       try {
         this.engine.closeInteraction(p.sessionId, id);
@@ -669,7 +735,8 @@ export class CodexAdapter implements AapHandler {
 
   protected handleServerRequest: ServerRequestHandler = (method, params, requestId) => {
     const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, any>;
-    const st = this.stateByThread(p.threadId);
+    const child = this.children.find(p.threadId);
+    const st = this.stateByThread(child?.parent ?? p.threadId);
     const known = [
       "item/commandExecution/requestApproval",
       "item/fileChange/requestApproval",
@@ -681,9 +748,10 @@ export class CodexAdapter implements AapHandler {
     if (!st) return Promise.resolve(this.cancelResult(method));
     return new Promise<unknown>((resolve) => {
       const id = `int_${randomUUID()}`;
-      const turnId = st.turn?.id ?? (typeof p.turnId === "string" ? p.turnId : undefined);
+      const turnId = (child ? child.active : st.turn?.id) ?? (typeof p.turnId === "string" ? p.turnId : undefined);
       const base = {
         id,
+        ...(child ? { slot_id: child.slot.id } : {}),
         blocking: method !== "item/tool/requestUserInput" || p.isBlocking !== false,
         ...(turnId ? { turn_id: turnId } : {}),
         ...(typeof p.itemId === "string" ? { item_id: p.itemId } : {}),
@@ -806,16 +874,7 @@ export class CodexAdapter implements AapHandler {
       await this.ensureHydrated(st);
       return st.questions.respond(params.interaction_id, params.action_id, params.input, async (client_msg_id, text) => {
         const reply = { session_id: st.id, client_msg_id, parts: [{ type: "text" as const, text }] };
-        const active = st.turn;
-        try {
-          return await this.send(reply, _ctx);
-        } catch (err) {
-          // A steer can lose the race with turn/completed. Only retry an explicit rejection, never an unknown outcome.
-          if (active && !st.turn && /no active turn|turn not found/i.test(rpcErrorMessage(err))) {
-            return this.send(reply, _ctx);
-          }
-          throw err;
-        }
+        return this.send(reply, _ctx);
       });
     }
     const pending = this.pending.get(params.interaction_id);
@@ -880,6 +939,18 @@ export class CodexAdapter implements AapHandler {
   protected readonly toolOutputs = new Map<string, { sessionId: ID; turnId: ID; output: string; dirty: boolean }>();
   protected flushTimer: NodeJS.Timeout | null = null;
 
+  private threadBusy(id: string): boolean {
+    const child = this.children.find(id);
+    if (child && (child.active || child.reading)) return true;
+    const st = this.stateByThread(id);
+    for (const request of this.pending.values()) {
+      if (request.params.threadId === id || request.sessionId === st?.id) return true;
+    }
+    return Boolean(st && (st.turn || st.startingTurn || st.resuming || st.compacting ||
+      st.autoTitle === "sampling" || !this.engine.hasSession(st.id) || !this.engine.getTurns(st.id).length ||
+      this.engine.getQueued(st.id).length));
+  }
+
   protected stateByThread(threadId: unknown): SessionState | undefined {
     return typeof threadId === "string" ? this.states.get(threadId) : undefined;
   }
@@ -923,10 +994,13 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  protected ensureTurnFor(st: SessionState, turnId: string): ID {
-    if (st.turn) return st.turn.id;
+  protected ensureTurnFor(st: SessionState, turnId: unknown): ID | undefined {
+    if (!validTurnId(turnId)) return;
+    const known = this.engine.getTurn(st.id, turnId);
+    if (known && known.status !== "running") return;
+    if (st.turn) return st.turn.id === turnId ? turnId : undefined;
     st.turn = { id: turnId, interrupted: false };
-    this.engine.upsertTurn(st.id, {
+    if (!known) this.engine.upsertTurn(st.id, {
       id: turnId,
       seq: this.engine.allocateTurnSeq(st.id),
       status: "running",
@@ -939,6 +1013,10 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected onNotification = (method: string, params: unknown): void => {
+    if (method === "skills/changed") {
+      for (const st of this.states.values()) if (st.features.loaded) void this.discover(st, true).catch(() => undefined);
+      return;
+    }
     if (typeof params !== "object" || params === null) return;
     const p = params as Record<string, any>;
     if (method === "mcpServer/elicitation/complete" || method === "elicitation/complete") {
@@ -957,11 +1035,54 @@ export class CodexAdapter implements AapHandler {
       }
       return;
     }
-    const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
+    if (method === "thread/started" && p.thread?.id) {
+      const t = p.thread;
+      // The originator may still be awaiting its own start/fork response.
+      setImmediate(() => {
+        if (this.closed || this.states.has(t.id) || t.source?.subAgent || this.children.find(t.id)) return;
+        const state = this.newState(t.id, t.cwd ? canonicalCwd(t.cwd) : this.defaultCwd, true);
+        state.model = t.model ?? undefined;
+        this.engine.registerSession(this.sessionFromThread(t, state));
+      });
+      return;
+    }
+    const tid = p.threadId ?? p.turn?.threadId;
+    const child = this.children.find(tid);
+    if (child && method !== "serverRequest/resolved") {
+      if (method === "thread/closed" || (method === "turn/completed" && child.active === p.turn?.id) ||
+          (method === "thread/status/changed" && (p.status?.type ?? p.status) === "notLoaded")) {
+        this.cancelPending(child.parent, method === "thread/closed" ? "thread" : "turn", tid);
+      }
+      if (method === "thread/closed") this.children.invalidate(tid);
+      else this.children.changed(child, method, p);
+      return;
+    }
+    const st = this.stateByThread(child?.parent ?? tid);
     if (!st) return;
+    if (st.early) {
+      st.early.push({ method, params });
+      return;
+    }
     if (st.startingTurn && (method.startsWith("turn/") || method.startsWith("item/") || method === "rawResponseItem/completed" || method === "error")) {
       st.startingTurn.push({ method, params });
       return;
+    }
+    const turnId = p.turnId ?? st.turn?.id;
+    if (method.startsWith("item/") || method === "turn/plan/updated" || method === "turn/diff/updated" ||
+        method === "rawResponseItem/completed") {
+      if (!validTurnId(turnId)) return;
+      const prior = this.engine.getTurn(st.id, turnId);
+      if (prior && prior.status !== "running") {
+        // A tool can finish after an interrupt. Only patch its existing row,
+        // without allocating a turn or touching the new turn's accumulators.
+        if (method === "item/completed" && p.item?.id) {
+          const previous = this.engine.getItem(st.id, turnId, p.item.id);
+          const item = previous && this.mapHistoryItem(p.item, previous.seq, true);
+          if (item) this.engine.upsertItem(st.id, turnId, item);
+        }
+        return;
+      }
+      if (st.turn && st.turn.id !== turnId) return;
     }
     switch (method) {
       case "serverRequest/resolved":
@@ -973,8 +1094,41 @@ export class CodexAdapter implements AapHandler {
           break;
         }
         return;
+      case "thread/queue/changed":
+        if (st.resumed) void st.features.refreshQueue(st.threadId).then(() => this.syncHeader(st)).catch(() => undefined);
+        return;
+      case "turn/diff/updated":
+        if (typeof p.diff === "string") this.engine.upsertDocumentSlot(st.id, {
+          id: "diff:" + turnId, role: "diff", kind: "document", title: "Changes", parent_turn_id: turnId,
+          status: "ready", updated_at: new Date().toISOString(),
+        }, "text/x-diff", p.diff);
+        return;
+      case "item/fileChange/patchUpdated":
+        this.onItem(st, turnId, { type: "fileChange", id: p.itemId, changes: p.changes }, false);
+        return;
+      case "item/mcpToolCall/progress":
+        this.onOutputDelta(st, p.itemId, String(p.message ?? "") + "\n");
+        return;
+      case "item/fileChange/outputDelta":
+        this.onOutputDelta(st, p.itemId, String(p.delta ?? ""));
+        return;
+      case "turn/plan/updated": {
+        if (!Array.isArray(p.plan)) return;
+        const turn = this.ensureTurnFor(st, turnId);
+        if (!turn) return;
+        const entries = p.plan.map((step: any, i: number) => ({
+          id: String(i), text: String(step.step ?? ""),
+          status: step.status === "completed" ? "completed" as const : step.status === "inProgress" ? "in_progress" as const : "pending" as const,
+        }));
+        this.engine.upsertChecklistSlot(st.id, {
+          id: "plan_" + turn, kind: "checklist", role: "plan", title: p.explanation || "Plan",
+          status: entries.length && entries.every(e => e.status === "completed") ? "completed" : "running",
+          parent_turn_id: turn, updated_at: new Date().toISOString(),
+        }, entries);
+        return;
+      }
       case "turn/started":
-        if (p.turn?.id) this.ensureTurnFor(st, String(p.turn.id));
+        this.ensureTurnFor(st, p.turn?.id);
         return;
       case "rawResponseItem/completed":
         if (p.item?.type === "function_call") st.questions.observe(p.item, p.turnId);
@@ -984,14 +1138,15 @@ export class CodexAdapter implements AapHandler {
         if (p.item?.type === "agentMessage" || method === "item/completed") {
           st.questions.observe(p.item, p.turnId ?? st.turn?.id);
         }
-        this.onItem(st, String(p.turnId ?? st.turn?.id ?? ""), p.item, method === "item/completed");
+        this.onItem(st, turnId, p.item, method === "item/completed");
         return;
+      case "item/plan/delta":
       case "item/agentMessage/delta":
-        this.onTextDelta(st, String(p.turnId), String(p.itemId), "message", String(p.delta ?? ""));
+        this.onTextDelta(st, turnId, String(p.itemId), "message", String(p.delta ?? ""));
         return;
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta":
-        this.onTextDelta(st, String(p.turnId), String(p.itemId), "thinking", String(p.delta ?? ""));
+        this.onTextDelta(st, turnId, String(p.itemId), "thinking", String(p.delta ?? ""));
         return;
       case "item/commandExecution/outputDelta":
         this.onOutputDelta(st, String(p.itemId), String(p.delta ?? ""));
@@ -1003,7 +1158,18 @@ export class CodexAdapter implements AapHandler {
           this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
         }
         return;
+      case "thread/goal/updated":
+      case "thread/goal/cleared":
+        st.goal = p.goal ?? null;
+        st.goalChecked = true;
+        this.syncHeader(st);
+        return;
+      case "thread/reverted":
+        if (!st.reverting && !st.turn) void this.syncThreadState(st, { forceEmit: true }).catch(() => { st.hydration = null; });
+        return;
       case "thread/closed":
+        st.goalChecked = false;
+        st.goal = undefined;
         st.resumed = false;
         this.cancelPending(st.id);
         if (st.turn) {
@@ -1028,6 +1194,9 @@ export class CodexAdapter implements AapHandler {
           st.resumed = false;
         } else if (statusType === "idle" || statusType === "active") {
           st.resumed = true;
+        }
+        if (inactive(statusType) && !st.startingTurn && st.turn) {
+          this.finishTurn(st, st.turn.interrupted || statusType === "notLoaded" ? "interrupted" : "completed");
         }
         return;
       }
@@ -1057,9 +1226,14 @@ export class CodexAdapter implements AapHandler {
   protected onTextDelta(st: SessionState, turnId: string, itemId: string, type: "message" | "thinking", delta: string): void {
     if (!delta) return;
     const turn = this.ensureTurnFor(st, turnId);
+    if (!turn) return;
     let acc = this.texts.get(itemId);
     if (!acc) {
-      acc = { sessionId: st.id, turnId: turn, seq: this.engine.allocateItemSeq(st.id, turn), type, text: "", dirty: false };
+      const previous = this.engine.getItem(st.id, turn, itemId);
+      const prefix = previous?.type === "message"
+        ? previous.parts.map(part => part.type === "text" ? part.text : "").join("")
+        : previous?.type === "thinking" ? previous.text : "";
+      acc = { sessionId: st.id, turnId: turn, seq: previous?.seq ?? this.engine.allocateItemSeq(st.id, turn), type, text: prefix, dirty: false };
       this.texts.set(itemId, acc);
     }
     acc.text += delta;
@@ -1163,10 +1337,20 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected onTurnCompleted(st: SessionState, turn: any): void {
+    if (!validTurnId(turn?.id)) return;
     this.flush();
-    for (const item of turn?.items ?? []) st.questions.observe(item, turn.id);
-    if (!st.turn) return;
-    const status = String(turn?.status ?? "completed");
+    for (const item of turn.items ?? []) st.questions.observe(item, turn.id);
+    const status = String(turn.status ?? "completed");
+    if (!st.turn || turn.id !== st.turn.id) {
+      // The idle notification may have settled this turn first.
+      const old = this.engine.getTurn(st.id, turn.id);
+      if (old?.status === "completed" && (status === "interrupted" || status === "failed")) {
+        this.engine.upsertTurn(st.id, status === "interrupted" ? { ...old, status } : {
+          ...old, status: "error", error: { code: "codex_error", message: turn.error?.message ?? "Codex stopped with an error", retryable: false },
+        });
+      }
+      return;
+    }
     if (status === "failed") {
       this.finishTurn(st, "error", { code: "codex_error", message: String(turn?.error?.message ?? "Codex stopped with an error"), retryable: false });
     } else if (status === "interrupted" || st.turn.interrupted) {
@@ -1181,21 +1365,33 @@ export class CodexAdapter implements AapHandler {
   protected onItem(st: SessionState, turnId: string, item: any, done: boolean): void {
     if (!item || typeof item.id !== "string") return;
     const turn = this.replay ?? this.ensureTurnFor(st, turnId);
+    if (!turn) return;
     const id = item.id as string;
     const upsert = (it: TimelineItem): void =>
       void this.engine.upsertItem(st.id, turn, it, this.replay ? { silent: true } : undefined);
     const existing = this.engine.getItem(st.id, turn, id);
     const seq = existing?.seq ?? this.texts.get(id)?.seq ?? this.engine.allocateItemSeq(st.id, turn);
+    this.children.link(st.id, turn, item);
+    const extra = extraItem(item, seq, done);
+    if (extra) { upsert(extra); return; }
+    if (done && ["plan", "fileChange", "mcpToolCall"].includes(item.type)) {
+      this.flush();
+      this.texts.delete(id);
+      this.toolOutputs.delete(id);
+    }
     switch (item.type) {
       case "userMessage": {
-        // Live, the adapter already recorded the user's message when it sent it; only history needs it.
-        if (!this.replay) return;
-        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
-          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
-        );
-        if (parts.length > 0) upsert({ id, seq, type: "user", parts: displayParts(parts) });
+        const client = item.clientId ?? item.clientUserMessageId;
+        if (!this.replay && ((!(this.rpc instanceof DesktopRouter) && !st.features.queue) ||
+            (client && (st.steering?.has(client) || this.engine.getTurn(st.id, turn)?.items.some(
+              it => it.type === "user" && it.client_msg_id === client && it.id !== id))))) return;
+        const message = userMessage(item, seq);
+        if (message) upsert(message);
         return;
       }
+      case "collabAgentToolCall":
+        upsert(collaboration(item, seq, done));
+        return;
       case "agentMessage":
         if (done && typeof item.text === "string" && item.text.trim()) {
           this.texts.delete(id);
@@ -1337,12 +1533,16 @@ export class CodexAdapter implements AapHandler {
 
   async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {
     const catalog = await this.loadCatalog();
-    const selections = buildCodexPreSessionSelections(catalog, params.draft_selections ?? {});
+    const features = new Features(this.rpc, this.engine, "");
+    await features.load(params.cwd ?? this.defaultCwd);
+    const collaboration = params.draft_selections?.collaboration;
+    if (typeof collaboration === "string" && features.modes.some(m => m.mode === collaboration)) features.collaboration = collaboration;
+    const selections = buildCodexPreSessionSelections(catalog, params.draft_selections ?? {}).concat(features.selection());
     return {
       agent: this.agentRef(),
       capabilities: buildCodexCapabilities({ running: false }),
       selections,
-      commands: buildCodexCommands({ running: false, exists: false }),
+      commands: buildCodexCommands({ running: false, exists: false }).concat(features.commands(true)),
     };
   }
 
@@ -1406,6 +1606,7 @@ export class CodexAdapter implements AapHandler {
   ): SessionState {
     const st: SessionState = {
       id,
+      features: new Features(this.rpc, this.engine, id),
       questions: new AsyncQuestions(this.engine, id, this.options.hasInteractionReceipt),
       threadId: exists ? id : "",
       cwd,
@@ -1466,7 +1667,9 @@ export class CodexAdapter implements AapHandler {
     }
     if (!st.modeOverridden) {
       const mode = modeFromResume(res);
-      if (mode) st.mode = mode;
+      // thread/read omits permissions. A resume inside turn/start must
+      // never silently grant more access than the user saw before sending.
+      if (mode && (!st.startingTurn || !higherAccess(st.mode, mode))) st.mode = mode;
     }
   }
 
@@ -1554,12 +1757,37 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
+  private async discover(st: SessionState, force = false) {
+    const loaded = st.features.loaded;
+    await st.features.load(st.cwd, force);
+    if ((!loaded || force) && this.engine.hasSession(st.id)) this.syncHeader(st);
+  }
+
+  private indexChildren(st: SessionState) {
+    const epoch = this.engine.getEpoch(st.id);
+    if (st.features.indexedEpoch === epoch) return;
+    st.features.indexedEpoch = epoch;
+    for (const turn of this.engine.getTurns(st.id)) for (const item of turn.items) {
+      const ids = item.ext?.["codex/children"];
+      if (Array.isArray(ids)) this.children.link(st.id, turn.id, { id: item.id, type: "collabAgentToolCall", receiverThreadIds: ids });
+    }
+  }
+
+  private async syncFeatures(st: SessionState) {
+    this.indexChildren(st);
+    await this.discover(st);
+    if (st.resumed && !st.lockedByOtherWriter && !st.providerUnavailable && st.features.queue === undefined) {
+      await st.features.refreshQueue(st.threadId).catch(() => undefined);
+      this.syncHeader(st);
+    }
+  }
+
   protected selectionsFor(st: SessionState): Selection[] {
-    return buildCodexPreSessionSelections(this.catalog ?? { models: [], profiles: [] }, {
+    return buildCodexPreSessionSelections(withCurrentModel(this.catalog ?? { models: [], profiles: [] }, st.model, st.effort), {
       ...(st.model ? { model: st.model } : {}),
       ...(st.effort ? { effort: st.effort } : {}),
       mode: st.mode,
-    });
+    }).concat(st.features.selection());
   }
 
   protected sessionFromThread(t: any, st: SessionState): Session {
@@ -1625,7 +1853,35 @@ export class CodexAdapter implements AapHandler {
       kind: "button",
       ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
     });
+    if (st.resumed && !st.lockedByOtherWriter && !st.providerUnavailable) actions.push(...st.features.queueActions());
+    if (st.resumed && st.features.backgroundTerminals && !st.lockedByOtherWriter && !st.providerUnavailable) {
+      actions.push({ id: "terminals", kind: "button", label: "Show background terminals" });
+      for (const terminal of st.features.terminals ?? []) actions.push({
+        id: "terminate:" + terminal.processId, kind: "button", label: "Stop " + terminal.command.slice(0, 60),
+        confirm: "Stop this background terminal?",
+      });
+    }
+    if (st.goal !== undefined && !st.lockedByOtherWriter && !st.providerUnavailable) {
+      actions.push({ id: "set_goal", kind: "text_input", label: "Set paused goal",
+        initial_value: st.goal?.objective, description: st.goal?.status });
+      if (st.goal) {
+        if (st.goal.status === "active") actions.push({ id: "pause_goal", kind: "button", label: "Pause goal" });
+        if (st.goal.status === "paused") actions.push({ id: "resume_goal", kind: "button", label: "Resume goal" });
+        actions.push({ id: "clear_goal", kind: "button", label: "Clear goal", confirm: "Clear this conversation goal?" });
+      }
+    }
     return actions;
+  }
+
+  private async readGoal(st: SessionState) {
+    if (!st.resumed || st.goalChecked || st.lockedByOtherWriter || st.providerUnavailable) return;
+    st.goalChecked = true;
+    const result = await this.rpc.request<{ goal: SessionState["goal"] }>("thread/goal/get", { threadId: st.threadId })
+      .catch(() => undefined);
+    if (result && st.resumed && st.goal === undefined) {
+      st.goal = result.goal;
+      this.syncHeader(st);
+    }
   }
 
   protected async requestThreadListPage(
@@ -1680,6 +1936,7 @@ export class CodexAdapter implements AapHandler {
         do {
           const page = await this.requestThreadListPage(cursor);
           for (const t of page.data ?? []) {
+            if (t.source?.subAgent?.thread_spawn?.parent_thread_id || this.children.find(t.id)) continue;
             seen += 1;
             const known = this.states.get(String(t.id));
             if (!known) {
@@ -1784,11 +2041,16 @@ export class CodexAdapter implements AapHandler {
   private async createThread(params: CreateSessionRequest): Promise<ID> {
     const catalog = await this.loadCatalog();
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
-    const wantedModel = params.selections?.model;
-    // The session id is the thread id, so notifications, listings and other processes all agree on it.
-    const started = await this.rpc.request<{ thread: { id: string; name?: string | null; modelProvider?: string | null } }>("thread/start", {
-      cwd,
-      ...(typeof wantedModel === "string" ? { model: wantedModel } : {}),
+    const features = new Features(this.rpc, this.engine, "");
+    await features.load(cwd);
+    const selected = resolveSelections(catalog, features.modes, params.selections ?? {});
+    const mode = selected.mode ?? catalog.defaultMode ?? "default";
+    const policy = this.policyFor(mode, cwd);
+    const started = await this.rpc.request<{ thread: { id: string; name?: string | null; modelProvider?: string | null };
+      model?: string; reasoningEffort?: string | null }>("thread/start", {
+      cwd, approvalPolicy: policy.approvalPolicy, sandbox: policy.sandbox, approvalsReviewer: policy.reviewer,
+      ...(selected.model ? { model: selected.model } : {}),
+      ...(params.selections?.effort ? { config: { model_reasoning_effort: selected.effort } } : {}),
     });
     const id = String(started.thread.id);
     const st = this.newState(id, cwd, true, true);
@@ -1797,15 +2059,14 @@ export class CodexAdapter implements AapHandler {
       st.threadModelProvider = createdProvider.trim();
     }
     if (this.options.shouldAutoTitle && !params.title && !started.thread.name) st.autoTitle = "pending";
-    const selections = buildCodexPreSessionSelections(catalog, params.selections ?? {});
-    const pick = (sid: string): string | undefined => {
-      const value = selections.find((s) => s.id === sid)?.value;
-      return typeof value === "string" ? value : undefined;
-    };
-    st.model = pick("model");
-    st.effort = pick("effort");
-    st.mode = pick("mode") ?? this.catalog?.defaultMode ?? "default";
-    st.modeOverridden = true;
+    st.model = selected.model ?? started.model ?? catalog.defaultModel;
+    st.effort = selected.effort ?? started.reasoningEffort ??
+      (catalog.models.find(m => m.id === st.model)?.defaultEffort || undefined);
+    st.mode = mode;
+    st.modeOverridden = selected.mode !== undefined;
+    st.features.adopt(features);
+    st.features.collaboration = selected.collaboration;
+    const selections = this.selectionsFor(st);
     st.hydration = Promise.resolve();
     this.engine.registerSession({
       id,
@@ -1821,6 +2082,7 @@ export class CodexAdapter implements AapHandler {
       commands: buildCodexCommands({ running: false, exists: true }),
       actions: this.sessionActions(st),
     });
+    this.syncHeader(st);
     return id;
   }
 
@@ -2076,8 +2338,51 @@ export class CodexAdapter implements AapHandler {
     return { session: this.engine.getSession(forkedId) };
   }
 
-  async rewindSession(): Promise<{ epoch: string }> {
-    throw new AapError("unsupported_capability", "Codex does not support file rewind");
+  async rewindSession(params: Parameters<AapHandler["rewindSession"]>[0], _ctx: CallOptions): Promise<{ epoch: string }> {
+    if (params.mode && params.mode !== "conversation") throw new AapError("unsupported_capability", "Codex cannot rewind files");
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    await this.followDesktop(st);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+    if (st.noRevert) throw new AapError("unsupported_capability", "Codex cannot revert this thread");
+    if (st.turn || st.compacting || st.startingTurn || st.reverting || this.engine.getQueued(st.id).length ||
+        this.engine.getInteractions(st.id).some(it => !st.questions.owns(it.id))) throw new AapError("busy", "Finish pending work before reverting");
+    const turns = this.engine.getTurns(st.id);
+    const index = params.after_turn_id === null ? 0 : turns.findIndex(t => t.id === params.after_turn_id) + 1;
+    if (params.after_turn_id !== null && !index) throw new AapError("not_found", "Unknown turn");
+    const before = turns[index];
+    if (!before) return { epoch: this.engine.getSnapshot(st.id).epoch };
+    st.reverting = true;
+    try {
+      await this.ensureResumed(st);
+      const threadId = st.threadId;
+      const { thread } = await this.rpc.request<{ thread: { turns: Turn[] } }>("thread/read", { threadId, includeTurns: true });
+      const raw = thread.turns;
+      if (st.turn || !Array.isArray(raw) || raw.length !== turns.length || raw.some((t, i) =>
+        t.id !== turns[i]?.id || ["running", "inProgress"].includes(t.status))) {
+        throw new AapError("busy", "Codex history changed. Refresh before reverting");
+      }
+      // Codex excludes the target; AAP keeps the requested turn. Never retry a destructive request.
+      await this.rpc.request("thread/revert", { threadId, beforeTurnId: before.id });
+      st.questions.reset(raw.slice(0, index));
+      const removed = new Set(turns.slice(index).map(t => t.id));
+      for (const slot of this.engine.getSlots(st.id)) {
+        if (slot.parent_turn_id && removed.has(slot.parent_turn_id)) {
+          this.children.forget(st.id, slot.id);
+          this.engine.deleteSlot(st.id, slot.id);
+        }
+      }
+      st.revertedToEmpty = index === 0;
+      const epoch = this.engine.resetTimelineEpoch(st.id, turns.slice(0, index));
+      this.syncHeader(st, { usage: undefined });
+      return { epoch };
+    } catch (err) {
+      if (!isMethodUnsupportedError(err) && !rpcErrorMessage(err).includes("unknown variant")) throw err;
+      st.noRevert = true;
+      this.syncHeader(st);
+      throw new AapError("unsupported_capability", "Update Codex for conversation rewind");
+    } finally { st.reverting = false; }
   }
 
   async runSessionAction(
@@ -2093,6 +2398,48 @@ export class CodexAdapter implements AapHandler {
       return { session: this.engine.getSession(params.session_id) };
     }
     const st = await this.resolveState(params.session_id);
+    if (params.action_id.startsWith("queue:")) {
+      if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("invalid_argument", "Unknown queue action");
+      try { await st.features.changeQueue(st.threadId, params.action_id, params.input); }
+      catch (err) { this.syncHeader(st); throw err; }
+      return { session: this.syncHeader(st) };
+    }
+    if (params.action_id === "terminals" || params.action_id.startsWith("terminate:")) {
+      if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("invalid_argument", "Unknown terminal action");
+      if (params.action_id !== "terminals") {
+        const processId = params.action_id.slice("terminate:".length);
+        const result = await this.rpc.request<{ terminated: boolean }>("thread/backgroundTerminals/terminate", { threadId: st.threadId, processId });
+        if (!result.terminated) throw new AapError("not_found", "The background terminal has already exited");
+      }
+      try { await st.features.listTerminals(st.threadId); }
+      catch (err) {
+        if (!isMethodUnsupportedError(err) && !rpcErrorMessage(err).includes("unknown variant")) throw err;
+        st.features.backgroundTerminals = false;
+        this.syncHeader(st);
+        throw new AapError("unsupported_capability", "Background terminals unavailable");
+      }
+      return { session: this.syncHeader(st) };
+    }
+    if (["set_goal", "pause_goal", "resume_goal", "clear_goal"].includes(params.action_id)) {
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+      if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+      await this.ensureResumed(st);
+      await this.readGoal(st);
+      if (!this.sessionActions(st).some(a => a.id === params.action_id)) throw new AapError("unsupported_capability", "Goal action unavailable");
+      const base = { threadId: st.threadId, origin: "user" };
+      if (params.action_id === "clear_goal") {
+        await this.rpc.request("thread/goal/clear", base);
+        st.goal = null;
+      } else {
+        const objective = params.input?.trim();
+        if (params.action_id === "set_goal" && !objective) throw new AapError("invalid_argument", "A goal is required");
+        const result = await this.rpc.request<{ goal: SessionState["goal"] }>("thread/goal/set", {
+          ...base, ...(params.action_id === "set_goal" ? { objective, status: "paused" } : { status: params.action_id === "pause_goal" ? "paused" : "active" }),
+        });
+        st.goal = result.goal;
+      }
+      return { session: this.syncHeader(st) };
+    }
     if (params.action_id === "continue_with_provider") {
       if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
       if (st.turn || st.compacting) {
@@ -2198,6 +2545,42 @@ export class CodexAdapter implements AapHandler {
     return { session: this.engine.getSession(st.id) };
   }
 
+  private async followDesktop(st: SessionState): Promise<void> {
+    if (st.following) return st.following;
+    if (!(this.rpc instanceof DesktopRouter) || !st.exists || st.resumed || st.providerUnavailable || st.startingTurn || st.turn) return;
+    const events: NonNullable<SessionState["early"]> = [];
+    st.early = events;
+    st.following = this.rpc.follow(st.threadId).catch(() => undefined).then((result?: ThreadResumeResult) => {
+      if (st.early !== events || !result?.thread) return;
+      this.restoreDesktop(st, result);
+      st.early = undefined;
+      for (const event of events) this.onNotification(event.method, event.params);
+      this.flush();
+    }).finally(() => {
+      st.early = undefined;
+      st.following = undefined;
+    });
+    return st.following;
+  }
+
+  private restoreDesktop(st: SessionState, result: ThreadResumeResult): void {
+    st.resumed = true;
+    st.lockedByOtherWriter = false;
+    this.applyResumeMeta(st, result);
+    const turns = result.thread.turns;
+    if (Array.isArray(turns)) {
+      const last = turns.at(-1);
+      st.questions.restore(turns);
+      const current = this.engine.getTurns(st.id);
+      const active = !inactive(result.thread.status);
+      const next = this.materializeRawTurns(turns, active, current);
+      if (!turnsContentEqual(current, next)) this.engine.resetTimelineEpoch(st.id, next);
+      st.turn = active && validTurnId(last?.id) && (last.status === "inProgress" || last.status === "running")
+        ? { id: last.id, interrupted: false } : null;
+    }
+    this.syncHeader(st);
+  }
+
   async getSnapshot(
     params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
     _ctx: CallOptions,
@@ -2205,6 +2588,9 @@ export class CodexAdapter implements AapHandler {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
     this.flush();
+    await this.followDesktop(st);
+    await this.readGoal(st);
+    await this.syncFeatures(st);
     return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2239,6 +2625,9 @@ export class CodexAdapter implements AapHandler {
         await this.syncThreadState(st, { forceEmit: false }).catch(() => undefined);
       }
     }
+    await this.followDesktop(st);
+    await this.readGoal(st);
+    await this.syncFeatures(st);
     yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
@@ -2248,12 +2637,14 @@ export class CodexAdapter implements AapHandler {
   async getCommands(params: { session_id: ID }, _ctx: CallOptions): Promise<{ commands: Command[] }> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    await this.discover(st);
     return { commands: this.engine.getCommands(st.id) };
   }
 
   async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, _ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    this.indexChildren(st);
     return { slots: this.engine.getSlots(st.id, params.kinds) };
   }
 
@@ -2263,12 +2654,15 @@ export class CodexAdapter implements AapHandler {
   ): AsyncIterable<SlotsWatchEvent> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    this.indexChildren(st);
     yield* this.engine.watchSlots(st.id, params.kinds, ctx.signal);
   }
 
   async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<SlotSnapshot> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    this.indexChildren(st);
+    if (params.slot_id.startsWith("subagent:")) await this.children.read(this.children.lookup(st.id, params.slot_id));
     return this.engine.getSlotSnapshot(st.id, params.slot_id, params.max_turns ?? 50);
   }
 
@@ -2278,6 +2672,8 @@ export class CodexAdapter implements AapHandler {
   ): AsyncIterable<SlotWatchEvent> {
     const st = await this.resolveState(params.session_id);
     await this.ensureHydrated(st);
+    this.indexChildren(st);
+    if (params.slot_id.startsWith("subagent:")) await this.children.read(this.children.lookup(st.id, params.slot_id));
     yield* this.engine.watchSlot(st.id, params.slot_id, params.max_turns ?? 50, ctx.signal);
   }
 
@@ -2297,13 +2693,11 @@ export class CodexAdapter implements AapHandler {
   protected mapHistoryItem(item: any, seq: number, done: boolean): TimelineItem | null {
     if (!item || typeof item.id !== "string") return null;
     const id = item.id as string;
+    const extra = extraItem(item, seq, done);
+    if (extra) return extra;
     switch (item.type) {
-      case "userMessage": {
-        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
-          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
-        );
-        return parts.length > 0 ? { id, seq, type: "user", parts: displayParts(parts) } : null;
-      }
+      case "userMessage": return userMessage(item, seq);
+      case "collabAgentToolCall": return collaboration(item, seq, done);
       case "agentMessage":
         if (typeof item.text === "string" && item.text.trim()) {
           return { id, seq, type: "message", parts: [{ type: "text", text: item.text }] };
@@ -2526,7 +2920,7 @@ export class CodexAdapter implements AapHandler {
             metaPatch = this.applyThreadReadMeta(st, res.thread);
             const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
             const hasExpectedHistory =
-              typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
+              !st.revertedToEmpty && typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
             if (readTurns && (readTurns.length > 0 || !hasExpectedHistory || wasLocked || st.providerUnavailable)) {
               rawTurns = readTurns;
             } else {
@@ -2647,7 +3041,7 @@ export class CodexAdapter implements AapHandler {
         metaPatch = this.applyThreadReadMeta(st, res.thread);
         const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
         const hasExpectedHistory =
-          typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
+          !st.revertedToEmpty && typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
         if (readTurns && (readTurns.length > 0 || !hasExpectedHistory)) {
           turns = readTurns;
         }
@@ -2711,13 +3105,18 @@ export class CodexAdapter implements AapHandler {
   protected policyFor(mode: string, cwd: string): { approvalPolicy: string; sandbox: string; sandboxPolicy: Record<string, unknown>; reviewer?: string } {
     const writable = { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
     if (mode === "auto") return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable, reviewer: "auto_review" };
-    if (mode === "bypass") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
-    return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable };
+    if (mode === "bypass") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" }, reviewer: "user" };
+    return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable, reviewer: "user" };
   }
 
-  protected toInput(parts: Parameters<AapHandler["send"]>[0]["parts"], command?: Parameters<AapHandler["send"]>[0]["command"]): unknown[] {
+  protected toInput(parts: Parameters<AapHandler["send"]>[0]["parts"], command?: Parameters<AapHandler["send"]>[0]["command"], features?: Features): unknown[] {
     const input: unknown[] = [];
-    if (command) input.push({ type: "text", text: formatSlashCommandLine(command), text_elements: [] });
+    const skill = command && features?.skills.get(command.id.replace(/^skill:/, ""));
+    if (skill) {
+      input.push({ type: "skill", name: skill.name, path: skill.path });
+      input.push({ type: "text", text: ("$" + skill.name + " " + (command?.args ?? "")).trim(), text_elements: [] });
+    } else if (command?.id.startsWith("skill:")) throw new AapError("invalid_argument", "Skill unavailable");
+    else if (command) input.push({ type: "text", text: formatSlashCommandLine(command), text_elements: [] });
     const imageExts = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
     // Place user text/snippets/file_refs before attachments so Codex's thread.preview starts with the user's message
     // and never glues a leading `@<attachment-path>` onto user text without whitespace.
@@ -2754,14 +3153,49 @@ export class CodexAdapter implements AapHandler {
 
   async send(params: Parameters<AapHandler["send"]>[0], _ctx: CallOptions): Promise<SendResult> {
     const st = await this.resolveState(params.session_id);
-    if (params.slot_id) throw new AapError("unsupported_capability", "Subagent input is not supported yet");
+    if (st.reverting) throw new AapError("busy", "Reverting history");
+    const shownMode = st.mode;
+    if (params.slot_id) {
+      await this.ensureHydrated(st);
+      this.indexChildren(st);
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+      if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+      if (params.delivery === "queue" || params.command) throw new AapError("unsupported_capability", "Child queues and commands unavailable");
+      const child = this.children.lookup(st.id, params.slot_id);
+      return this.engine.deduplicateSend(st.id, params.client_msg_id, () =>
+        this.children.send(child, this.toInput(params.parts), params.client_msg_id, params.delivery === "steer"));
+    }
     await this.ensureHydrated(st);
+    await this.followDesktop(st);
+    if (st.lockedByOtherWriter && this.rpc instanceof DesktopRouter) await this.syncThreadState(st);
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+    if (!st.modeOverridden && higherAccess(shownMode, st.mode)) {
+      st.mode = shownMode;
+      this.syncHeader(st);
+    }
     return this.engine.deduplicateSend(st.id, params.client_msg_id, async () => {
       const delivery = params.delivery ?? "auto";
-      if (delivery === "queue") return this.enqueue(st, params);
-      if (st.turn) return this.steer(st, params);
+      if (params.command) await this.discover(st);
+      if (delivery === "queue") {
+        if (!st.exists || !st.threadId) return this.enqueue(st, params);
+        if (!st.resumed) await this.ensureResumed(st);
+        if (st.features.queue === undefined) await st.features.refreshQueue(st.threadId);
+        if (st.features.queue) {
+          const input = this.toInput(params.parts, params.command, st.features);
+          const result = await st.features.add(st.threadId, input, params.client_msg_id);
+          this.syncHeader(st);
+          return result;
+        }
+        return this.enqueue(st, params);
+      }
+      if (st.turn) {
+        try { return await this.steer(st, params); }
+        catch (err) {
+          if (delivery !== "auto" || st.turn || !(err instanceof AapError) || !rejectedSteer(err.cause)) throw err;
+          return this.startTurn(st, params);
+        }
+      }
       if (st.compacting) throw new AapError("busy", "Compaction is starting; wait or queue your message");
       if (delivery === "steer") throw new AapError("invalid_argument", "Cannot steer: no active turn");
       return this.startTurn(st, params);
@@ -2779,7 +3213,7 @@ export class CodexAdapter implements AapHandler {
   }
 
   protected async drainQueue(st: SessionState): Promise<void> {
-    if (st.turn) return;
+    if (st.turn || st.features.queue) return;
     const queued = this.engine.getQueued(st.id);
     const next = queued[0];
     if (!next) return;
@@ -2792,8 +3226,8 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  protected async startTurn(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">): Promise<SendResult> {
-    const items = this.toInput(input.parts, input.command);
+  protected async startTurn(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">, nativeInput?: unknown[]): Promise<SendResult> {
+    const items = nativeInput ?? this.toInput(input.parts, input.command, st.features);
     if (items.length === 0) throw new AapError("invalid_argument", "Nothing to send");
     const policy = this.policyFor(st.mode, st.cwd);
     if (!st.exists) {
@@ -2802,6 +3236,7 @@ export class CodexAdapter implements AapHandler {
         ...(st.model ? { model: st.model } : {}),
         approvalPolicy: policy.approvalPolicy,
         sandbox: policy.sandbox,
+        approvalsReviewer: policy.reviewer,
       });
       st.threadId = String(started.thread.id);
       st.exists = true;
@@ -2825,9 +3260,11 @@ export class CodexAdapter implements AapHandler {
   ): Promise<SendResult> {
     const res = await this.withResumedThread(st, () => {
       const activePolicy = this.policyFor(st.mode, st.cwd);
+      const model = st.model ?? this.catalog?.defaultModel ?? this.catalog?.models[0]?.id;
       return this.rpc.request<{ turn: { id: string } }>("turn/start", {
         threadId: st.threadId,
         input: items,
+        ...st.features.settings(model, st.effort),
         clientUserMessageId: input.client_msg_id,
         cwd: st.cwd,
         ...(st.model ? { model: st.model } : {}),
@@ -2869,15 +3306,25 @@ export class CodexAdapter implements AapHandler {
     return { outcome: "started", turn_id: turnId, item_id: itemId };
   }
 
-  protected async steer(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">): Promise<SendResult> {
+  protected async steer(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">, nativeInput?: unknown[]): Promise<SendResult> {
     const turn = st.turn;
     if (!turn) throw new AapError("invalid_argument", "Cannot steer: no active turn");
-    const items = this.toInput(input.parts, input.command);
+    const items = nativeInput ?? this.toInput(input.parts, input.command, st.features);
     if (items.length === 0) throw new AapError("invalid_argument", "Nothing to send");
+    (st.steering ??= new Set()).add(input.client_msg_id);
     try {
       await this.rpc.request("turn/steer", { threadId: st.threadId, input: items, clientUserMessageId: input.client_msg_id, expectedTurnId: turn.id });
     } catch (err) {
-      throw new AapError("invalid_argument", `Cannot steer: ${err instanceof Error ? err.message : String(err)}`);
+      if (rejectedSteer(err)) {
+        if (st.turn === turn) {
+          turn.rejected = true;
+          this.finishTurn(st, "interrupted", undefined, false);
+        }
+        throw new AapError("invalid_argument", "Cannot steer: no active turn", { cause: err });
+      }
+      throw new AapError("invalid_argument", `Cannot steer: ${rpcErrorMessage(err)}`, { cause: err });
+    } finally {
+      st.steering.delete(input.client_msg_id);
     }
     const itemId = `u_${randomUUID()}`;
     this.engine.upsertItem(st.id, turn.id, {
@@ -2894,6 +3341,11 @@ export class CodexAdapter implements AapHandler {
   async cancelQueued(params: { session_id: ID; queue_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
     const st = await this.resolveState(params.session_id);
     const queued = this.engine.getQueued(st.id);
+    if (st.features.queue) {
+      await st.features.remove(st.threadId, params.queue_id);
+      this.syncHeader(st);
+      return { ok: true };
+    }
     const next = queued.filter((q) => q.id !== params.queue_id);
     if (next.length === queued.length) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
     this.engine.setQueued(st.id, next);
@@ -2905,16 +3357,52 @@ export class CodexAdapter implements AapHandler {
     const queued = this.engine.getQueued(st.id);
     const message = queued.find((q) => q.id === params.queue_id);
     if (!message) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
-    this.engine.setQueued(st.id, queued.filter((q) => q.id !== params.queue_id));
+    if (st.features.queue && !st.turn) {
+      const { turn } = await this.rpc.request<{ turn: { id: string } }>("thread/queue/start", {
+        threadId: st.threadId, queuedSubmissionId: params.queue_id,
+      });
+      if (!this.engine.getTurn(st.id, turn.id)) this.ensureTurnFor(st, turn.id);
+      const existing = this.engine.getTurn(st.id, turn.id)?.items.find(item => item.type === "user");
+      const itemId = existing?.id ?? "u_" + turn.id;
+      if (!existing) this.engine.upsertItem(st.id, turn.id, {
+        id: itemId, seq: this.engine.allocateItemSeq(st.id, turn.id), type: "user",
+        client_msg_id: message.client_msg_id, parts: message.parts,
+      });
+      await st.features.refreshQueue(st.threadId).catch(() => undefined);
+      return { outcome: "started", turn_id: turn.id, item_id: itemId };
+    }
+    const nativeInput = st.features.queuedInput.get(params.queue_id);
+    if (st.features.queue) await st.features.remove(st.threadId, params.queue_id);
+    else this.engine.setQueued(st.id, queued.filter((q) => q.id !== params.queue_id));
     const input = { client_msg_id: message.client_msg_id ?? message.id, parts: message.parts, ...(message.command ? { command: message.command } : {}) };
-    if (st.turn && params.mode === "steer") return this.steer(st, input);
+    if (st.turn && params.mode === "steer") {
+      const active = st.turn;
+      try { return await this.steer(st, input, nativeInput); }
+      catch (err) {
+        // The deleted submission was definitely rejected. An unknown delivery
+        // (timeout or disconnect) must never trigger another write.
+        if (!(err instanceof AapError) || !rejectedSteer(err.cause)) throw err;
+        if (!st.turn && !active.rejected) return this.startTurn(st, input, nativeInput);
+        // A final notification is still in flight or another turn has begun.
+        if (nativeInput) return st.features.add(st.threadId, nativeInput, input.client_msg_id);
+        return this.enqueue(st, input);
+      }
+    }
     if (st.turn) await this.interruptAndWait(st);
-    return this.startTurn(st, input);
+    return this.startTurn(st, input, nativeInput);
   }
 
   async interrupt(params: { session_id: ID; slot_id?: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
     const st = await this.resolveState(params.session_id);
-    if (params.slot_id) throw new AapError("unsupported_capability", "Subagent interrupt is not supported yet");
+    if (params.slot_id) {
+      await this.ensureHydrated(st);
+      this.indexChildren(st);
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+      if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+      const child = await this.children.control(this.children.lookup(st.id, params.slot_id));
+      if (child.active) await this.rpc.request("turn/interrupt", { threadId: child.threadId, turnId: child.active });
+      return { ok: true };
+    }
     await this.interruptAndWait(st);
     return { ok: true };
   }
@@ -2938,7 +3426,7 @@ export class CodexAdapter implements AapHandler {
     }
   }
 
-  protected finishTurn(st: SessionState, status: "completed" | "interrupted" | "error", error?: { code: string; message: string; retryable: boolean }): void {
+  protected finishTurn(st: SessionState, status: "completed" | "interrupted" | "error", error?: { code: string; message: string; retryable: boolean }, drain = true): void {
     const active = st.turn;
     if (!active) return;
     this.flush();
@@ -2949,6 +3437,14 @@ export class CodexAdapter implements AapHandler {
     const tokensBefore = st.pendingCompactTokensBefore;
     st.pendingCompactTokensBefore = undefined;
     this.cancelPending(st.id, "turn");
+    const planId = "plan_" + active.id;
+    if (this.engine.getSlots(st.id, ["checklist"]).some(slot => slot.id === planId && slot.status === "running")) {
+      const plan = this.engine.getSlotSnapshot(st.id, planId);
+      if (plan.kind === "checklist") this.engine.upsertChecklistSlot(st.id, {
+        ...plan.slot, status: status === "error" ? "failed" : status === "interrupted" ? "cancelled" : "ready",
+        updated_at: new Date().toISOString(),
+      }, plan.entries);
+    }
     const turn = this.engine.getTurn(st.id, active.id);
     if (turn) {
       const tokensAfter = status === "completed" ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
@@ -2978,7 +3474,7 @@ export class CodexAdapter implements AapHandler {
         void this.generateTitle(st, active.id);
       }
     }
-    void this.drainQueue(st);
+    if (drain) void this.drainQueue(st);
   }
 
   /** A sample reuses the current model and context without sending a message or creating a second turn. */
@@ -3016,6 +3512,7 @@ export class CodexAdapter implements AapHandler {
   /** Re-derives capabilities and selections from the adapter's state and publishes the session header. */
   protected syncHeader(st: SessionState, patch: Partial<Session> = {}): Session {
     const busy = Boolean(st.turn || st.compacting);
+    if (st.revertedToEmpty && this.engine.getTurns(st.id).length) st.revertedToEmpty = false;
     return this.engine.updateSession(st.id, (cur) => {
       const ext = this.mergeProviderExt(patch.ext ?? cur.ext, st);
       return {
@@ -3024,16 +3521,17 @@ export class CodexAdapter implements AapHandler {
         status: busy ? "running" : cur.status === "error" ? "error" : "idle",
         capabilities: buildCodexCapabilities({
           running: busy,
+          noRevert: st.noRevert,
           locked: st.lockedByOtherWriter,
           providerUnavailable: st.providerUnavailable,
         }),
         selections: this.selectionsFor(st),
         commands: buildCodexCommands({
           running: busy,
-          exists: st.exists,
+          exists: st.exists && !st.revertedToEmpty,
           locked: st.lockedByOtherWriter,
           providerUnavailable: st.providerUnavailable,
-        }),
+        }).concat(st.features.commands(busy || st.lockedByOtherWriter || st.providerUnavailable)),
         actions: this.sessionActions(st),
         ext,
       };
@@ -3048,26 +3546,14 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
     const catalog = await this.loadCatalog();
-    for (const [id, value] of Object.entries(params.values)) {
-      if (typeof value !== "string") throw new AapError("invalid_argument", `Selection ${id} takes a single value`);
-      if (id === "model") {
-        if (!catalog.models.some((m) => m.id === value)) throw new AapError("invalid_argument", `Unknown model: ${value}`);
-        st.model = value;
-        // Effort levels belong to the model: fall back to one the new model has.
-        const next = buildCodexPreSessionSelections(catalog, { model: value, ...(st.effort ? { effort: st.effort } : {}) });
-        const effort = next.find((s) => s.id === "effort")?.value;
-        st.effort = typeof effort === "string" ? effort : undefined;
-      } else if (id === "effort") {
-        const allowed = this.selectionsFor(st).find((s) => s.id === "effort")?.options ?? [];
-        if (!allowed.some((o) => o.value === value)) throw new AapError("invalid_argument", `Unknown effort level: ${value}`);
-        st.effort = value;
-      } else if (id === "mode") {
-        if (!CODEX_MODES.some((m) => m.value === value)) throw new AapError("invalid_argument", `Unknown permission mode: ${value}`);
-        st.mode = value;
-        st.modeOverridden = true;
-      } else {
-        throw new AapError("invalid_argument", `Unknown selection: ${id}`);
-      }
+    if (params.values.collaboration !== undefined) await st.features.load(st.cwd);
+    const next = resolveSelections(withCurrentModel(catalog, st.model, st.effort), st.features.modes, params.values, st);
+    if (next.model !== undefined) st.model = next.model;
+    st.effort = next.effort;
+    if (next.collaboration !== undefined) st.features.collaboration = next.collaboration;
+    if (next.mode !== undefined) {
+      st.mode = next.mode;
+      st.modeOverridden = true;
     }
     return { selections: this.syncHeader(st).selections };
   }
@@ -3081,6 +3567,29 @@ export class CodexAdapter implements AapHandler {
     if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
     const cmdId = params.command_id.replace(/^\/+/u, "").toLowerCase();
     if (cmdId !== "compact") {
+      if (st.turn || st.compacting || st.startingTurn) throw new AapError("busy", "A turn is running");
+      if (st.providerUnavailable) throw providerUnavailableError(st.threadModelProvider);
+      await this.discover(st);
+      if (cmdId === "review") {
+        if (!st.features.review) throw new AapError("unsupported_capability", "Review unavailable");
+        const instructions = params.args?.trim();
+        const result = await this.withResumedThread(st, () => this.rpc.request<{ turn: { id: string } }>("review/start", {
+          threadId: st.threadId, delivery: "inline", target: instructions ? { type: "custom", instructions } : { type: "uncommittedChanges" },
+        })).catch(err => {
+          if (!isMethodUnsupportedError(err) && !rpcErrorMessage(err).includes("unknown variant")) throw err;
+          st.features.review = false;
+          this.syncHeader(st);
+          throw new AapError("unsupported_capability", "Review unavailable");
+        });
+        if (!this.engine.getTurn(st.id, result.turn.id)) this.ensureTurnFor(st, result.turn.id);
+        return {};
+      }
+      const skill = st.features.skills.get(params.command_id.replace(/^skill:|^\//, ""));
+      if (skill) {
+        await this.send({ session_id: st.id, client_msg_id: randomUUID(), parts: [],
+          command: { id: "skill:" + skill.name, name: skill.name, args: params.args } }, _ctx);
+        return {};
+      }
       throw new AapError("invalid_argument", `Unknown Codex command: ${params.command_id}`);
     }
     if (params.args?.trim()) {
@@ -3089,7 +3598,7 @@ export class CodexAdapter implements AapHandler {
     if (st.turn || st.compacting) {
       throw new AapError("busy", "A turn is running; wait for it to finish before compacting");
     }
-    if (!st.exists || !st.threadId) {
+    if (!st.exists || !st.threadId || st.revertedToEmpty) {
       throw new AapError("invalid_argument", "Nothing to compact: the conversation has not started yet");
     }
     st.compacting = true;

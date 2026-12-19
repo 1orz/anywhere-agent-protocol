@@ -126,6 +126,16 @@ export class AsyncQuestions {
     private readonly hasReceipt?: (sessionId: string, interactionId: string) => boolean,
   ) {}
 
+  owns(id: string) { return id.startsWith("int_" + MESSAGE_PREFIX); }
+
+  reset(turns: readonly any[]) {
+    for (const form of this.engine.getInteractions(this.sessionId)) {
+      if (this.owns(form.id)) this.engine.closeInteraction(this.sessionId, form.id);
+    }
+    this.closed.clear();
+    this.restore(turns);
+  }
+
   private show(form: Interaction): void {
     if (this.closed.has(form.id) || this.engine.getInteraction(this.sessionId, form.id)) return;
     if (this.hasReceipt?.(this.sessionId, form.id)) {

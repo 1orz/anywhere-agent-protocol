@@ -30,6 +30,7 @@
     "test": "yarn build && node --no-warnings=ExperimentalWarning --test dist/tests/*.test.js"
   },
   "dependencies": {
-    "@anywhere-labs/aap": "0.1.0"
+    "@anywhere-labs/aap": "0.1.0",
+    "ws": "^8.18.0"
   }
 }

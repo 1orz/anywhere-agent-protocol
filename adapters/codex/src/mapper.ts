@@ -32,6 +32,7 @@ export const EFFORT_LABELS: Record<string, string> = {
 };
 
 export interface CodexCatalog {
+  defaultModel?: string;
   models: Array<{ id: string; displayName: string; description: string; efforts: string[]; defaultEffort: string }>;
   profiles: Array<{ id: string; description: string | null; allowed: boolean }>;
   /** The level the user's Codex config already sets (`sandbox_mode`, `approvals_reviewer`); used when none is picked. */
@@ -45,7 +46,7 @@ export function buildCodexPreSessionSelections(
   const selections: Selection[] = [];
   if (catalog.models.length > 0) {
     const wanted = typeof draft.model === "string" ? draft.model : undefined;
-    const selected = catalog.models.find((m) => m.id === wanted) ?? catalog.models[0]!;
+    const selected = catalog.models.find((m) => m.id === wanted) ?? catalog.models.find(m => m.id === catalog.defaultModel) ?? catalog.models[0]!;
     selections.push({
       id: "model",
       kind: "single",
@@ -136,6 +137,7 @@ export function buildCodexCommands(flags: {
 }
 
 export function buildCodexCapabilities(flags: {
+  noRevert?: boolean;
   running: boolean;
   locked?: boolean;
   providerUnavailable?: boolean;
@@ -150,7 +152,7 @@ export function buildCodexCapabilities(flags: {
       rename: locked,
       delete: locked,
       fork: locked,
-      rewind: cap(false, false, "files_not_supported"),
+      rewind: flags.noRevert ? cap(false) : locked,
       set_selections: locked,
       run_command: locked,
       input_image: locked,
@@ -168,7 +170,7 @@ export function buildCodexCapabilities(flags: {
       rename: unavailable,
       delete: cap(true, true),
       fork: cap(true, true),
-      rewind: cap(false, false, "files_not_supported"),
+      rewind: flags.noRevert ? cap(false) : unavailable,
       set_selections: unavailable,
       run_command: unavailable,
       input_image: unavailable,
@@ -185,7 +187,7 @@ export function buildCodexCapabilities(flags: {
     rename: cap(true, true),
     delete: busy ? cap(true, false, "turn_running") : cap(true, true),
     fork: busy ? cap(true, false, "turn_running") : cap(true, true),
-    rewind: cap(false, false, "files_not_supported"),
+    rewind: flags.noRevert ? cap(false) : busy ? cap(true, false, "turn_running") : cap(true),
     set_selections: cap(true, true),
     run_command: busy ? cap(true, false, "turn_running") : cap(true, true),
     input_image: cap(true, true),

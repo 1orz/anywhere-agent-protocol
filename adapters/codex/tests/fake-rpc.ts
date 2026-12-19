@@ -1,3 +1,4 @@
+import { CodexRpcError } from "../src/rpc.js";
 import type { CodexRpcLike, NotificationHandler, RpcId, ServerRequestHandler } from "../src/rpc.js";
 
 /** In-memory stand-in for the codex app-server connection: queued responses per method, plus hooks to push server traffic. */
@@ -27,6 +28,9 @@ export class FakeRpc implements CodexRpcLike {
   async request<T = unknown>(method: string, params?: unknown): Promise<T> {
     this.calls.push({ method, params });
     const queue = this.responses.get(method);
+    if (!queue?.length && ["thread/read", "thread/resume", "thread/queue/list"].includes(method)) {
+      throw new CodexRpcError({ code: -32601, message: "Unsupported RPC" });
+    }
     if (!queue || queue.length === 0) throw new Error(`FakeRpc: no response queued for ${method}`);
     const entry = queue.shift()!;
     if (!entry.ok) throw entry.error;
