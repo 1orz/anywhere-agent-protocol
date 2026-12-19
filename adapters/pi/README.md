@@ -10,6 +10,12 @@ First-party native **Anywhere Agent Protocol (AAP v0.1)** adapter for [Pi](https
 - **Project Trust visibility**: Detects untrusted `.pi/*` and `.agents/skills` resources and surfaces a non-blocking AAP interaction (`Trust & save` / `Allow once` / `Skip & remember`) backed by atomic updates to `~/.pi/agent/trust.json`, instead of Pi silently skipping project resources in headless mode.
 - **Rich streaming & ecosystem support**: Maps Pi's `compaction_start`/`compaction_end` to live AAP compaction progress notices, `auto_retry_*` to retry notices, dynamic per-model `input_image` and thinking levels (`off`..`max`), native `!`/`!!` shortcut bash execution, `/compact`/`/bash`/`/stats`/`/export`/`/reload` action commands, extension UI dialogs (`select`/`confirm`/`input`/`editor`/`notify`/`setWidget`), and third-party extension event-bus traffic (such as `pi-subagents` / `pi-goal`) into AAP Slots.
 
+## Session settings and rewind
+
+Draft thinking levels follow the selected model. While the adapter is running it keeps the session's model, thinking level and auto-compaction choice across worker restarts, including before the first prompt and after a rewind to an empty conversation. Pi 1.10 also persists `set_auto_compaction` to its own settings file. The adapter skips this call when the worker already has the requested value.
+
+After a rewind, token totals follow the active JSONL branch. An empty conversation has no prior token usage.
+
 ## Usage
 
 ```ts

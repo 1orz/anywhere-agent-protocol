@@ -241,7 +241,11 @@ interface PiSessionRecord {
   compacting: boolean;
   modelKey?: string; // `<provider>/<id>`
   thinkingLevel: PiThinkingLevel;
-  availableThinkingLevels: PiThinkingLevel[];
+  // Until the first live state, only explicitly chosen values override Pi's own defaults.
+  restoreThinking?: boolean;
+  restoreCompaction?: boolean;
+  // Pi RPC totals include abandoned branches. Use the parsed active path after a rewind.
+  branched?: boolean;
   mode: PiPermissionMode;
   autoCompaction: boolean;
   /** One-time session trust override (not persisted to trust.json). */
@@ -743,12 +747,12 @@ export class PiAgentAdapter implements AapHandler {
   private modelByKey = new Map<string, PiModel>();
   private defaultModelKey: string | undefined;
   private defaultThinkingLevel: PiThinkingLevel = "medium";
-  private defaultAvailableThinkingLevels: PiThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
+  private readonly levelsByModel = new Map<string, PiThinkingLevel[]>();
   private defaultAutoCompaction = true;
   private catalogCommands: Command[] = buildBuiltinPiCommands();
   private catalogProbed = false;
   private catalogProbeInflight: Promise<void> | null = null;
-  private initialSelectionsFallback: Selection[] = [];
+  private fallbackOptions?: SelectionOption[];
   private disposed = false;
 
   private readonly sessions = new Map<ID, PiSessionRecord>();
@@ -793,8 +797,28 @@ export class PiAgentAdapter implements AapHandler {
       this.setAvailableModels(localModels);
     }
 
-    if (options.initialCatalog?.selections?.length) {
-      this.initialSelectionsFallback = structuredClone([...options.initialCatalog.selections]);
+    if (!localModels.length && options.initialCatalog?.selections?.length) {
+      const initial = options.initialCatalog.selections;
+      const model = initial.find(s => s.id === "model");
+      const thinking = initial.find(s => s.id === "thinking");
+      const compact = initial.find(s => s.id === "auto_compaction")?.value;
+      this.fallbackOptions = structuredClone(model?.options);
+      if (typeof model?.value === "string") {
+        this.defaultModelKey ??= model.value;
+        this.rememberLevels(model.value, thinking?.options?.map(o => o.value));
+      }
+      if (!localDefaults.defaultThinkingLevel && isPiThinkingLevel(thinking?.value)) this.defaultThinkingLevel = thinking.value;
+      if (localDefaults.autoCompaction === undefined && typeof compact === "boolean") this.defaultAutoCompaction = compact;
+      // Legacy hosts only supply the AAP picker. Recover model capabilities from its badges.
+      const badgesKnown = this.fallbackOptions?.some(o => o.badges?.includes("reasoning"));
+      this.setAvailableModels((this.fallbackOptions ?? []).flatMap(o => {
+        const key = splitModelKey(o.value);
+        return key ? [{
+          id: key.modelId, provider: key.provider, name: o.label,
+          reasoning: badgesKnown ? Boolean(o.badges?.includes("reasoning")) : undefined,
+          input: o.badges?.includes("vision") ? ["text", "image"] : ["text"],
+        }] : [];
+      }));
     }
     if (options.initialCatalog?.commands?.length) {
       this.catalogCommands = structuredClone([...options.initialCatalog.commands]);
@@ -825,6 +849,16 @@ export class PiAgentAdapter implements AapHandler {
   private resolveModel(modelKey: string | undefined): PiModel | undefined {
     if (!modelKey) return undefined;
     return this.modelByKey.get(modelKey);
+  }
+
+  private rememberLevels(model: string | undefined, levels?: string[]): void {
+    const valid = levels?.filter(isPiThinkingLevel);
+    if (model && valid?.length) this.levelsByModel.set(model, valid);
+  }
+
+  private levelsFor(model?: string): PiThinkingLevel[] {
+    if (this.resolveModel(model)?.reasoning === false) return ["off"];
+    return (model && this.levelsByModel.get(model)) || ["off", "minimal", "low", "medium", "high"];
   }
 
   private knownContextWindow(provider: string, modelId: string): number | undefined {
@@ -889,14 +923,13 @@ export class PiAgentAdapter implements AapHandler {
   private buildSelections(params: {
     modelKey?: string;
     thinkingLevel: PiThinkingLevel;
-    availableThinkingLevels: readonly PiThinkingLevel[];
     mode: PiPermissionMode;
     autoCompaction: boolean;
   }): Selection[] {
     const selections: Selection[] = [];
 
     // 1. Model selection (grouped by provider)
-    const modelOptions: SelectionOption[] = this.availableModels.map((m) => {
+    const modelOptions: SelectionOption[] = structuredClone(this.fallbackOptions) ?? this.availableModels.map((m) => {
       const ctxLabel = formatContextTokens(m.contextWindow);
       const badges: string[] = [];
       if (m.reasoning) badges.push("reasoning");
@@ -933,13 +966,7 @@ export class PiAgentAdapter implements AapHandler {
     }
 
     // 2. Thinking / reasoning effort selection
-    const activeModel = this.resolveModel(activeModelKey);
-    const levels =
-      params.availableThinkingLevels.length > 0
-        ? [...params.availableThinkingLevels]
-        : activeModel?.reasoning === false
-          ? (["off"] as PiThinkingLevel[])
-          : [...this.defaultAvailableThinkingLevels];
+    const levels = this.levelsFor(activeModelKey);
     const effectiveThinking = levels.includes(params.thinkingLevel) ? params.thinkingLevel : levels[0] ?? "off";
     const thinkingDisabled = levels.length <= 1 && levels[0] === "off";
 
@@ -1020,10 +1047,7 @@ export class PiAgentAdapter implements AapHandler {
         if (typeof stateRes?.autoCompactionEnabled === "boolean") {
           this.defaultAutoCompaction = stateRes.autoCompactionEnabled;
         }
-        if (levelsRes?.levels?.length) {
-          const valid = levelsRes.levels.filter(isPiThinkingLevel);
-          if (valid.length > 0) this.defaultAvailableThinkingLevels = valid;
-        }
+        this.rememberLevels(this.defaultModelKey, levelsRes?.levels);
         if (cmdsRes?.commands) {
           this.catalogCommands = mapPiRpcCommands(cmdsRes.commands);
         }
@@ -1079,6 +1103,7 @@ export class PiAgentAdapter implements AapHandler {
       if (existing) {
         existing.filePath = filePath;
         if (!existing.running) {
+          existing.branched = parsed.activePath.length !== parsed.entries.length;
           existing.lastMtimeMs = parsed.meta.mtimeMs;
           existing.lastSize = parsed.meta.size;
           existing.hasExplicitName = parsed.meta.hasExplicitName;
@@ -1086,6 +1111,7 @@ export class PiAgentAdapter implements AapHandler {
             existing.modelKey = modelKeyOf(parsed.meta.modelProvider, parsed.meta.modelId);
           }
           if (isPiThinkingLevel(parsed.meta.thinkingLevel)) {
+            existing.restoreThinking = true;
             existing.thinkingLevel = parsed.meta.thinkingLevel;
           }
           // Mark stale if already hydrated and file changed externally (e.g. Pi CLI appended entries)
@@ -1096,7 +1122,7 @@ export class PiAgentAdapter implements AapHandler {
             ...cur,
             title: parsed.meta.title,
             updated_at: parsed.meta.updatedAt,
-            ...(parsed.usage ? { usage: parsed.usage } : {}),
+            usage: parsed.usage,
             capabilities: this.buildSessionCapabilities({
               running: existing.running,
               hasTurns: parsed.meta.turnCount > 0,
@@ -1105,7 +1131,6 @@ export class PiAgentAdapter implements AapHandler {
             selections: this.buildSelections({
               modelKey: existing.modelKey,
               thinkingLevel: existing.thinkingLevel,
-              availableThinkingLevels: existing.availableThinkingLevels,
               mode: existing.mode,
               autoCompaction: existing.autoCompaction,
             }),
@@ -1129,13 +1154,14 @@ export class PiAgentAdapter implements AapHandler {
         cwd: parsed.meta.cwd,
         hydrated: false,
         hydrating: null,
+        branched: parsed.activePath.length !== parsed.entries.length,
         lastMtimeMs: parsed.meta.mtimeMs,
         lastSize: parsed.meta.size,
         running: false,
         compacting: false,
         modelKey,
         thinkingLevel,
-        availableThinkingLevels: [...this.defaultAvailableThinkingLevels],
+        restoreThinking: Boolean(parsed.meta.thinkingLevel),
         mode: "full-access",
         autoCompaction: this.defaultAutoCompaction,
         sessionTrustOverride: null,
@@ -1174,7 +1200,6 @@ export class PiAgentAdapter implements AapHandler {
         selections: this.buildSelections({
           modelKey: rec.modelKey,
           thinkingLevel: rec.thinkingLevel,
-          availableThinkingLevels: rec.availableThinkingLevels,
           mode: rec.mode,
           autoCompaction: rec.autoCompaction,
         }),
@@ -1240,6 +1265,7 @@ export class PiAgentAdapter implements AapHandler {
         return;
       }
 
+      rec.branched = parsed.activePath.length !== parsed.entries.length;
       rec.lastMtimeMs = parsed.meta.mtimeMs;
       rec.lastSize = parsed.meta.size;
       rec.hasExplicitName = parsed.meta.hasExplicitName;
@@ -1249,6 +1275,7 @@ export class PiAgentAdapter implements AapHandler {
         rec.modelKey = modelKeyOf(parsed.meta.modelProvider, parsed.meta.modelId);
       }
       if (isPiThinkingLevel(parsed.meta.thinkingLevel)) {
+        rec.restoreThinking = true;
         rec.thinkingLevel = parsed.meta.thinkingLevel;
       }
 
@@ -1281,7 +1308,7 @@ export class PiAgentAdapter implements AapHandler {
       ...cur,
       ...(overrides?.title ? { title: overrides.title } : {}),
       ...(overrides?.updatedAt ? { updated_at: overrides.updatedAt } : {}),
-      ...(overrides?.usage ? { usage: overrides.usage } : {}),
+      ...(overrides && "usage" in overrides ? { usage: overrides.usage } : {}),
       status: rec.running ? "running" : "idle",
       capabilities: this.buildSessionCapabilities({
         running: rec.running,
@@ -1291,7 +1318,6 @@ export class PiAgentAdapter implements AapHandler {
       selections: this.buildSelections({
         modelKey: rec.modelKey,
         thinkingLevel: rec.thinkingLevel,
-        availableThinkingLevels: rec.availableThinkingLevels,
         mode: rec.mode,
         autoCompaction: rec.autoCompaction,
       }),
@@ -1429,16 +1455,54 @@ export class PiAgentAdapter implements AapHandler {
     }
   }
 
+  private async selectWorkerModel(worker: PiRpcTransport, key: string, signal?: AbortSignal): Promise<string> {
+    const parsed = splitModelKey(key);
+    if (!parsed) throw new AapError("invalid_argument", `Invalid Pi model key (expected provider/id): ${key}`);
+    const model = await worker.command<PiModel>("set_model", parsed, { signal });
+    if (!isValidPiModel(model)) return key;
+    const actual = modelKeyOf(model.provider, model.id);
+    this.modelByKey.set(actual, model);
+    this.availableModels = [...this.modelByKey.values()];
+    return actual;
+  }
+
+  private async readLevels(worker: PiRpcTransport, model?: string, signal?: AbortSignal): Promise<PiThinkingLevel[]> {
+    const response = await worker.command<{ levels?: string[] }>("get_available_thinking_levels", {}, { signal })
+      .catch(() => undefined);
+    this.rememberLevels(model, response?.levels);
+    return this.levelsFor(model);
+  }
+
+  private async restoreWorkerSelections(rec: PiSessionRecord, worker: PiRpcTransport, state: PiRpcSessionState, signal?: AbortSignal) {
+    const current = isValidPiModel(state.model) ? modelKeyOf(state.model.provider, state.model.id) : undefined;
+    const desired = rec.restoreThinking || !isPiThinkingLevel(state.thinkingLevel) ? rec.thinkingLevel : state.thinkingLevel;
+    const switching = rec.modelKey !== undefined && rec.modelKey !== current;
+    const key = switching ? await this.selectWorkerModel(worker, rec.modelKey!, signal) : current;
+    const levels = await this.readLevels(worker, key, signal);
+    const thinking = levels.includes(desired) ? desired : levels[0]!;
+    if (switching || thinking !== state.thinkingLevel) {
+      await worker.command("set_thinking_level", { level: thinking }, { signal });
+    }
+    // This RPC also updates Pi's settings file. Avoid writing it on ordinary worker startup.
+    const compact = rec.restoreCompaction ? rec.autoCompaction : state.autoCompactionEnabled ?? rec.autoCompaction;
+    if (rec.restoreCompaction && compact !== state.autoCompactionEnabled) {
+      await worker.command("set_auto_compaction", { enabled: compact }, { signal });
+    }
+    rec.modelKey = key;
+    rec.thinkingLevel = thinking;
+    rec.autoCompaction = compact;
+    rec.restoreThinking = true;
+    if (!rec.firstEntryIdByTurn.size) this.defaultModelKey ??= current;
+  }
+
   private async ensureWorker(rec: PiSessionRecord, signal?: AbortSignal): Promise<PiRpcTransport> {
+    if (rec.workerStarting) return rec.workerStarting;
     if (rec.worker && !rec.worker.closed) {
       if (rec.idleTimer) {
         clearTimeout(rec.idleTimer);
         rec.idleTimer = null;
       }
       return rec.worker;
-    }
-    if (rec.workerStarting) {
-      return rec.workerStarting;
     }
 
     const trust = inspectProjectTrust(rec.cwd, this.agentDir);
@@ -1480,33 +1544,19 @@ export class PiAgentAdapter implements AapHandler {
       rec.worker = worker;
       rec.workerUnsubs = [unsubEvent, unsubUi, unsubExit];
 
-      // Hydrate live model catalog, thinking levels, commands, and stats from the worker
-      const [stateRes, modelsRes, levelsRes, cmdsRes, statsRes] = await Promise.all([
-        worker.command<PiRpcSessionState>("get_state", {}, { signal }).catch(() => undefined),
+      // A new worker can have global defaults even though the active branch already has local choices.
+      const [stateRes, modelsRes, cmdsRes, statsRes] = await Promise.all([
+        worker.command<PiRpcSessionState>("get_state", {}, { signal }),
         worker.command<{ models?: PiModel[] }>("get_available_models", {}, { signal }).catch(() => undefined),
-        worker.command<{ levels?: string[] }>("get_available_thinking_levels", {}, { signal }).catch(() => undefined),
         worker.command<{ commands?: PiRpcCommandInfo[] }>("get_commands", {}, { signal }).catch(() => undefined),
-        worker.command<PiRpcSessionStats>("get_session_stats", {}, { signal }).catch(() => undefined),
+        rec.branched ? undefined : worker.command<PiRpcSessionStats>("get_session_stats", {}, { signal }).catch(() => undefined),
       ]);
-
       if (modelsRes?.models?.length) {
+        this.fallbackOptions = undefined;
         this.setAvailableModels(modelsRes.models.filter(isValidPiModel));
         this.catalogProbed = true;
       }
-      if (isValidPiModel(stateRes?.model)) {
-        rec.modelKey = modelKeyOf(stateRes.model.provider, stateRes.model.id);
-        this.defaultModelKey ??= rec.modelKey;
-      }
-      if (isPiThinkingLevel(stateRes?.thinkingLevel)) {
-        rec.thinkingLevel = stateRes.thinkingLevel;
-      }
-      if (typeof stateRes?.autoCompactionEnabled === "boolean") {
-        rec.autoCompaction = stateRes.autoCompactionEnabled;
-      }
-      if (levelsRes?.levels?.length) {
-        const valid = levelsRes.levels.filter(isPiThinkingLevel);
-        if (valid.length > 0) rec.availableThinkingLevels = valid;
-      }
+      await this.restoreWorkerSelections(rec, worker, stateRes, signal);
       if (cmdsRes?.commands) {
         rec.commands = mapPiRpcCommands(cmdsRes.commands);
         this.catalogCommands = [...rec.commands];
@@ -1519,7 +1569,10 @@ export class PiAgentAdapter implements AapHandler {
       });
       this.scheduleWorkerIdleEviction(rec);
       return worker;
-    })().finally(() => {
+    })().catch(async error => {
+      await this.closeSessionWorker(rec);
+      throw error;
+    }).finally(() => {
       rec.workerStarting = null;
     });
 
@@ -2503,9 +2556,11 @@ export class PiAgentAdapter implements AapHandler {
   }
 
   private async refreshSessionStats(rec: PiSessionRecord): Promise<void> {
-    if (!rec.worker || rec.worker.closed) return;
+    const worker = rec.worker;
+    if (!worker || worker.closed || rec.branched) return;
     try {
-      const stats = await rec.worker.command<PiRpcSessionStats>("get_session_stats", {}, { timeoutMs: 5_000 });
+      const stats = await worker.command<PiRpcSessionStats>("get_session_stats", {}, { timeoutMs: 5_000 });
+      if (worker !== rec.worker || rec.branched) return;
       const usage = this.usageFromStats(stats, rec.modelKey);
       if (usage) {
         this.engine.updateSession(rec.id, (cur) => ({ ...cur, usage }));
@@ -2545,6 +2600,8 @@ export class PiAgentAdapter implements AapHandler {
           knownContextWindow: (p, m) => this.knownContextWindow(p, m),
         });
         if (parsed) {
+          rec.branched = parsed.activePath.length !== parsed.entries.length;
+          if (rec.branched) this.engine.updateSession(rec.id, cur => ({ ...cur, usage: parsed.usage }));
           rec.lastMtimeMs = parsed.meta.mtimeMs;
           rec.lastSize = parsed.meta.size;
           const liveTurns = this.engine.getTurns(rec.id);
@@ -2813,40 +2870,24 @@ export class PiAgentAdapter implements AapHandler {
 
   async inspectContext(params: InspectContextRequest, ctx: CallOptions): Promise<InspectContextResponse> {
     const cwd = params.cwd ? tryCanonicalizePath(params.cwd) : this.defaultCwd;
-    if (!this.catalogProbed && this.availableModels.length === 0 && this.initialSelectionsFallback.length === 0) {
+    if (!this.catalogProbed && !this.availableModels.length && !this.fallbackOptions?.length) {
       await this.ensureCatalogProbed(cwd, ctx.signal).catch(() => undefined);
     }
 
     const draft = params.draft_selections ?? {};
-    const draftModel = typeof draft.model === "string" ? draft.model : this.defaultModelKey;
+    const draftModel = typeof draft.model === "string" &&
+      (this.resolveModel(draft.model) || this.fallbackOptions?.some(o => o.value === draft.model))
+      ? draft.model : this.defaultModelKey ?? this.fallbackOptions?.[0]?.value;
     const draftThinking = isPiThinkingLevel(draft.thinking) ? draft.thinking : this.defaultThinkingLevel;
     const draftMode = isPiPermissionMode(draft.mode) ? draft.mode : "full-access";
     const draftAutoCompact = typeof draft.auto_compaction === "boolean" ? draft.auto_compaction : this.defaultAutoCompaction;
 
-    const selectedModel = this.resolveModel(draftModel);
-    const levels: PiThinkingLevel[] =
-      selectedModel?.reasoning === false
-        ? ["off"]
-        : [...this.defaultAvailableThinkingLevels];
-
-    const selections =
-      this.availableModels.length > 0 || this.catalogProbed
-        ? this.buildSelections({
-            modelKey: draftModel,
-            thinkingLevel: draftThinking,
-            availableThinkingLevels: levels,
-            mode: draftMode,
-            autoCompaction: draftAutoCompact,
-          })
-        : this.initialSelectionsFallback.length > 0
-          ? structuredClone(this.initialSelectionsFallback)
-          : this.buildSelections({
-              modelKey: draftModel,
-              thinkingLevel: draftThinking,
-              availableThinkingLevels: levels,
-              mode: draftMode,
-              autoCompaction: draftAutoCompact,
-            });
+    const selections = this.buildSelections({
+      modelKey: draftModel,
+      thinkingLevel: draftThinking,
+      mode: draftMode,
+      autoCompaction: draftAutoCompact,
+    });
 
     return {
       agent: {
@@ -2937,7 +2978,8 @@ export class PiAgentAdapter implements AapHandler {
       compacting: false,
       modelKey: initialModelKey,
       thinkingLevel: initialThinking,
-      availableThinkingLevels: [...this.defaultAvailableThinkingLevels],
+      restoreThinking: params.selections?.thinking !== undefined,
+      restoreCompaction: params.selections?.auto_compaction !== undefined,
       mode: initialMode,
       autoCompaction: initialAutoCompaction,
       sessionTrustOverride: null,
@@ -2973,7 +3015,6 @@ export class PiAgentAdapter implements AapHandler {
         selections: this.buildSelections({
           modelKey: rec.modelKey,
           thinkingLevel: rec.thinkingLevel,
-          availableThinkingLevels: rec.availableThinkingLevels,
           mode: rec.mode,
           autoCompaction: rec.autoCompaction,
         }),
@@ -3101,13 +3142,15 @@ export class PiAgentAdapter implements AapHandler {
       cwd: forked.cwd,
       hydrated: Boolean(parsed),
       hydrating: null,
+      branched: !!parsed && parsed.activePath.length !== parsed.entries.length,
       lastMtimeMs: parsed?.meta.mtimeMs ?? Date.now(),
       lastSize: parsed?.meta.size ?? 0,
       running: false,
       compacting: false,
       modelKey: rec.modelKey,
       thinkingLevel: rec.thinkingLevel,
-      availableThinkingLevels: [...rec.availableThinkingLevels],
+      restoreThinking: rec.restoreThinking,
+      restoreCompaction: rec.restoreCompaction,
       mode: rec.mode,
       autoCompaction: rec.autoCompaction,
       sessionTrustOverride: rec.sessionTrustOverride,
@@ -3198,6 +3241,7 @@ export class PiAgentAdapter implements AapHandler {
     });
     const nextTurns = parsed?.turns ?? turns.slice(0, keepIdx + 1);
     if (parsed) {
+      rec.branched = parsed.activePath.length !== parsed.entries.length;
       rec.lastMtimeMs = parsed.meta.mtimeMs;
       rec.lastSize = parsed.meta.size;
       rec.lastEntryIdByTurn = parsed.lastEntryIdByTurn;
@@ -3212,9 +3256,13 @@ export class PiAgentAdapter implements AapHandler {
       }
     }
 
+    if (keepIdx === -1) {
+      rec.restoreThinking = true;
+      rec.restoreCompaction = true;
+    }
     const epoch = this.engine.resetTimelineEpoch(rec.id, nextTurns);
     this.syncSessionHeader(rec, {
-      ...(parsed?.usage ? { usage: parsed.usage } : {}),
+      usage: keepIdx === -1 ? undefined : parsed?.usage,
       updatedAt: new Date().toISOString(),
     });
     return { epoch };
@@ -3455,6 +3503,7 @@ export class PiAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<{ selections: Selection[] }> {
     const rec = await this.ensureHydrated(params.session_id);
+    if (rec.workerStarting) await rec.workerStarting;
 
     // Apply `model` first so thinking levels cascade cleanly
     const entries = Object.entries(params.values).sort(([a], [b]) => (a === "model" ? -1 : b === "model" ? 1 : 0));
@@ -3462,39 +3511,29 @@ export class PiAgentAdapter implements AapHandler {
     for (const [selId, val] of entries) {
       if (selId === "model") {
         if (typeof val !== "string") throw new AapError("invalid_argument", "Model selection must be a string");
-        const parsed = splitModelKey(val);
-        if (!parsed) throw new AapError("invalid_argument", `Invalid Pi model key (expected provider/id): ${val}`);
+        if (!splitModelKey(val)) throw new AapError("invalid_argument", `Invalid Pi model key (expected provider/id): ${val}`);
         const worker = await this.ensureWorker(rec, ctx.signal);
-        const updatedModel = await worker.command<PiModel>(
-          "set_model",
-          { provider: parsed.provider, modelId: parsed.modelId },
-          { signal: ctx.signal },
-        );
-        rec.modelKey = modelKeyOf(updatedModel?.provider ?? parsed.provider, updatedModel?.id ?? parsed.modelId);
-        if (updatedModel && !this.modelByKey.has(rec.modelKey)) {
-          this.setAvailableModels([...this.availableModels, updatedModel]);
-        }
-        const levelsRes = await worker
-          .command<{ levels?: string[] }>("get_available_thinking_levels", {}, { signal: ctx.signal })
-          .catch(() => undefined);
-        if (levelsRes?.levels?.length) {
-          const valid = levelsRes.levels.filter(isPiThinkingLevel);
-          if (valid.length > 0) {
-            rec.availableThinkingLevels = valid;
-            if (!valid.includes(rec.thinkingLevel)) rec.thinkingLevel = valid[0]!;
-          }
+        if (rec.modelKey !== val) {
+          rec.modelKey = await this.selectWorkerModel(worker, val, ctx.signal);
+          const levels = await this.readLevels(worker, rec.modelKey, ctx.signal);
+          const state = await worker.command<PiRpcSessionState>("get_state", {}, { signal: ctx.signal });
+          const active = state.thinkingLevel ?? rec.thinkingLevel;
+          rec.thinkingLevel = levels.includes(active) ? active : levels[0]!;
         }
         continue;
       }
 
       if (selId === "thinking") {
-        if (!isPiThinkingLevel(val)) {
+        const levelsKnown = (rec.modelKey && this.levelsByModel.has(rec.modelKey)) ||
+          this.resolveModel(rec.modelKey)?.reasoning === false;
+        if (!isPiThinkingLevel(val) || (levelsKnown && !this.levelsFor(rec.modelKey).includes(val))) {
           throw new AapError("invalid_argument", `Unsupported thinking level: ${String(val)}`);
         }
-        if (rec.worker && !rec.worker.closed) {
+        if (rec.worker && !rec.worker.closed && rec.thinkingLevel !== val) {
           await rec.worker.command("set_thinking_level", { level: val }, { signal: ctx.signal });
         }
         rec.thinkingLevel = val;
+        rec.restoreThinking = true;
         continue;
       }
 
@@ -3515,10 +3554,11 @@ export class PiAgentAdapter implements AapHandler {
         if (typeof val !== "boolean") {
           throw new AapError("invalid_argument", "auto_compaction must be a boolean");
         }
-        rec.autoCompaction = val;
-        if (rec.worker && !rec.worker.closed) {
+        if (rec.worker && !rec.worker.closed && rec.autoCompaction !== val) {
           await rec.worker.command("set_auto_compaction", { enabled: val }, { signal: ctx.signal });
         }
+        rec.autoCompaction = val;
+        rec.restoreCompaction = true;
         continue;
       }
 
@@ -3590,6 +3630,12 @@ export class PiAgentAdapter implements AapHandler {
     }
 
     if (cmdId === "stats") {
+      if (rec.branched) {
+        const usage = this.engine.getSession(rec.id).usage;
+        this.scheduleWorkerIdleEviction(rec);
+        const tokens = (usage?.input_tokens ?? 0) + (usage?.output_tokens ?? 0);
+        return { notice: tokens ? `Session stats: ${tokens.toLocaleString()} tokens` : "No usage recorded yet." };
+      }
       const stats = await worker.command<PiRpcSessionStats>("get_session_stats", {}, { signal: ctx.signal });
       const usage = this.usageFromStats(stats, rec.modelKey);
       if (usage) this.engine.updateSession(rec.id, (cur) => ({ ...cur, usage }));

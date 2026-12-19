@@ -311,7 +311,7 @@ function resolveConfigOptionId(opt: AcpSessionConfigOption): string | undefined 
   return opt.configId ?? opt.id;
 }
 
-function inferSelectionRole(opt: AcpSessionConfigOption): string {
+export function inferSelectionRole(opt: AcpSessionConfigOption): string {
   const cat = (opt.category ?? "").toLowerCase();
   const id = (resolveConfigOptionId(opt) ?? "").toLowerCase();
   if (cat === "model" || id === "model") return "model";

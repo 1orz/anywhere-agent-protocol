@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -254,6 +254,133 @@ describe("PiAgentAdapter", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("reapplies empty-session settings before the first prompt, including after idle eviction", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pi-empty-"));
+    const workers: FakePiRpcTransport[] = [];
+    const adapter = await PiAgentAdapter.connect({
+      agentDir: dir, defaultCwd: dir, workerIdleTtlMs: 25,
+      workerFactory(req) {
+        const worker = new FakePiRpcTransport(req);
+        workers.push(worker);
+        return worker;
+      },
+    });
+    t.after(async () => { await adapter.close(); rmSync(dir, { recursive: true, force: true }); });
+    const first = await adapter.createSession({ selections: { thinking: "low", auto_compaction: false } }, {});
+    assert.equal(workers.length, 0);
+    await adapter.send({ session_id: first.session.id, client_msg_id: "first", parts: [{ type: "text", text: "a" }] }, {});
+    assert.deepEqual(workers[0]!.commands.map(c => c.type).filter(c => c.startsWith("set_") || c === "prompt"),
+      ["set_thinking_level", "set_auto_compaction", "prompt"]);
+    workers[0]!.emitEvent({ type: "agent_settled", aborted: false });
+
+    const second = await adapter.createSession({ selections: {
+      thinking: "low", auto_compaction: false, model: "deepseek/deepseek-reasoner",
+    } }, {});
+    const initial = workers.at(-1)!;
+    assert.equal(initial.commands.filter(c => c.type === "set_model").length, 1);
+    for (let i = 0; i < 100 && !initial.closed; i++) await new Promise(r => setTimeout(r, 10));
+    assert.ok(initial.closed);
+    await adapter.send({ session_id: second.session.id, client_msg_id: "second", parts: [{ type: "text", text: "b" }] }, {});
+    const restarted = workers.at(-1)!;
+    assert.notEqual(initial, restarted);
+    assert.deepEqual(restarted.commands.map(c => c.type).filter(c => c.startsWith("set_") || c === "prompt"),
+      ["set_model", "set_thinking_level", "set_auto_compaction", "prompt"]);
+    assert.equal(restarted.model.id, TEXT_ONLY_MODEL.id);
+    assert.equal(restarted.thinkingLevel, "low");
+    assert.equal(restarted.autoCompaction, false);
+  });
+
+  it("keeps the selected model, thinking and compaction across zero-turn rewind, clears usage and retries startup safely", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pi-rewind-"));
+    const { filePath, sessionId: session_id } = createEmptyPiSessionFile({ cwd: dir, agentDir: dir });
+    appendFileSync(filePath, [
+      { type: "message", id: "u1", parentId: null, message: { role: "user", content: "test" } },
+      { type: "message", id: "a1", parentId: "u1", message: {
+        role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 123, output: 12 },
+      } },
+    ].map(e => JSON.stringify({ ...e, timestamp: new Date().toISOString() }) + "\n").join(""));
+    const workers: FakePiRpcTransport[] = [];
+    const adapter = await PiAgentAdapter.connect({
+      agentDir: dir, defaultCwd: dir, workerFactory(req) {
+        const worker = new FakePiRpcTransport(req);
+        workers.push(worker);
+        if (workers.length === 2) worker.customCommandHandler = type => {
+          if (type === "set_model") throw new Error("model unavailable");
+        };
+        return worker;
+      },
+    });
+    t.after(async () => { await adapter.close(); rmSync(dir, { recursive: true, force: true }); });
+    assert.equal((await adapter.getSnapshot({ session_id }, {})).session.usage?.input_tokens, 123);
+    await adapter.setSelections({ session_id, values: {
+      thinking: "low", model: "deepseek/deepseek-reasoner", auto_compaction: false,
+    } }, {});
+    await adapter.rewindSession({ session_id, after_turn_id: null }, {});
+    const reset = await adapter.getSnapshot({ session_id }, {});
+    assert.equal(reset.turns.length, 0);
+    assert.equal(reset.session.usage, undefined);
+    const send = () => adapter.send({ session_id, client_msg_id: "retry", parts: [{ type: "text", text: "again" }] }, {});
+    await assert.rejects(send(), /model unavailable/);
+    assert.equal(workers[1]!.closed, true);
+    assert.ok(!workers[1]!.commands.some(c => c.type === "prompt"));
+    await send();
+    assert.equal(workers[2]!.model.id, TEXT_ONLY_MODEL.id);
+    assert.equal(workers[2]!.thinkingLevel, "low");
+    assert.equal(workers[2]!.autoCompaction, false);
+    assert.equal((await adapter.getSession({ session_id }, {})).session.usage, undefined);
+    const marker = JSON.parse(readFileSync(filePath, "utf8").trim().split("\n").at(-1)!);
+    appendFileSync(filePath, [
+      { type: "message", id: "u2", parentId: marker.id, message: { role: "user", content: "again" } },
+      { type: "message", id: "a2", parentId: "u2", message: {
+        role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 32, output: 1 },
+      } },
+    ].map(e => JSON.stringify({ ...e, timestamp: new Date().toISOString() }) + "\n").join(""));
+    workers[2]!.emitEvent({ type: "agent_settled", aborted: false });
+    assert.equal((await adapter.getSession({ session_id }, {})).session.usage?.input_tokens, 32);
+  });
+
+  it("derives thinking per draft model from both the live probe and the cached picker without another worker", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pi-draft-"));
+    const plain = { ...TEXT_ONLY_MODEL, id: "mini", reasoning: false };
+    let probes = 0;
+    const live = await PiAgentAdapter.connect({
+      agentDir: dir, defaultCwd: dir,
+      workerFactory(req) {
+        probes++;
+        const worker = new FakePiRpcTransport(req);
+        worker.model = plain;
+        worker.thinkingLevel = "off";
+        worker.customCommandHandler = (type, payload) => {
+          if (type === "get_available_models") return { models: [plain, VISION_MODEL] };
+          if (type === "get_available_thinking_levels" && worker.model === plain) return { levels: ["off"] };
+          if (type === "set_model" && payload.modelId === plain.id) return worker.model = plain;
+        };
+        return worker;
+      },
+    });
+    const baseline = await live.inspectContext({}, {});
+    const cached = await PiAgentAdapter.connect({
+      agentDir: dir, defaultCwd: dir, initialCatalog: { selections: baseline.selections },
+      workerFactory() { throw new Error("unexpected worker"); },
+    });
+    t.after(async () => { await cached.close(); await live.close(); rmSync(dir, { recursive: true, force: true }); });
+    const model = "anthropic/claude-sonnet-4-5";
+    for (const adapter of [live, cached]) {
+      const draft = await adapter.inspectContext({ draft_selections: { model, thinking: "high", mode: "plan", auto_compaction: false } }, {});
+      assert.deepEqual(draft.selections.map(s => s.value), [model, "high", "plan", false]);
+      assert.equal(draft.capabilities.input_image.available, true);
+      assert.equal(draft.selections.find(s => s.id === "thinking")?.disabled, false);
+      const initial = await adapter.inspectContext({}, {});
+      assert.deepEqual(initial.selections.map(s => s.value), ["deepseek/mini", "off", "full-access", true]);
+      assert.equal(initial.selections.find(s => s.id === "thinking")?.disabled, true);
+    }
+    assert.equal(probes, 1);
+    const { session } = await live.createSession({ selections: { model, thinking: "max" } }, {});
+    assert.equal(session.selections.find(s => s.id === "thinking")?.value, "max");
+    const back = await live.setSelections({ session_id: session.id, values: { model: "deepseek/mini" } }, {});
+    assert.deepEqual(back.selections.find(s => s.id === "thinking")?.options?.map(o => o.value), ["off"]);
   });
 
   it("handles live streaming, dynamic input_image + xhigh/max thinking, permissions, plan review, compaction, steer/queue, !bash, and extension events", async () => {

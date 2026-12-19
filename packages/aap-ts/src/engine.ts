@@ -568,6 +568,9 @@ export class AapSessionEngine {
   resetTimelineEpoch(sessionId: ID, newTurns: Turn[] = [], newEpoch = `ep_${randomUUID()}`): string {
     const rec = this.requireRecord(sessionId);
     rec.epoch = newEpoch;
+    // Pending callbacks keep their original maps and cannot affect a later epoch.
+    rec.clientMsgCache = new Map();
+    rec.pendingSends = new Map();
     rec.turns.clear();
     rec.nextItemSeqByTurn.clear();
     let maxSeq = 0;
@@ -847,24 +850,24 @@ export class AapSessionEngine {
     clientMsgId: string,
     execute: () => Promise<SendResult>,
   ): Promise<SendResult> {
-    const rec = this.requireRecord(sessionId);
-    const cached = rec.clientMsgCache.get(clientMsgId);
+    const { clientMsgCache, pendingSends } = this.requireRecord(sessionId);
+    const cached = clientMsgCache.get(clientMsgId);
     if (cached) return structuredClone(cached);
-    const inFlight = rec.pendingSends.get(clientMsgId);
+    const inFlight = pendingSends.get(clientMsgId);
     if (inFlight) return structuredClone(await inFlight);
 
     const pending = Promise.resolve().then(execute);
-    rec.pendingSends.set(clientMsgId, pending);
+    pendingSends.set(clientMsgId, pending);
     try {
       const result = await pending;
-      rec.clientMsgCache.set(clientMsgId, structuredClone(result));
-      if (rec.clientMsgCache.size > 256) {
-        const oldestKey = rec.clientMsgCache.keys().next().value;
-        if (oldestKey !== undefined) rec.clientMsgCache.delete(oldestKey);
+      clientMsgCache.set(clientMsgId, structuredClone(result));
+      if (clientMsgCache.size > 256) {
+        const oldestKey = clientMsgCache.keys().next().value;
+        if (oldestKey !== undefined) clientMsgCache.delete(oldestKey);
       }
       return result;
     } finally {
-      rec.pendingSends.delete(clientMsgId);
+      pendingSends.delete(clientMsgId);
     }
   }
 

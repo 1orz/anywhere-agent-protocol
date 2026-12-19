@@ -243,6 +243,26 @@ test("Concurrent sends share one acceptance and later retries return the cached 
   assert.equal(executions, 1);
 });
 
+test("Resetting the timeline isolates cached and in-flight sends, even for the same client id", async () => {
+  const engine = new AapSessionEngine();
+  engine.registerSession(sampleSession());
+  const old: SendResult = { outcome: "queued", queue_id: "before" };
+  const fresh: SendResult = { outcome: "queued", queue_id: "after" };
+  await engine.deduplicateSend("s1", "cached", async () => old);
+  let resolveOld!: (result: SendResult) => void;
+  const pending = engine.deduplicateSend("s1", "pending", () => new Promise(resolve => { resolveOld = resolve; }));
+  await Promise.resolve();
+  engine.resetTimelineEpoch("s1", []);
+  assert.deepEqual(await engine.deduplicateSend("s1", "cached", async () => fresh), fresh);
+  let resolveNew!: (result: SendResult) => void;
+  const next = engine.deduplicateSend("s1", "pending", () => new Promise(resolve => { resolveNew = resolve; }));
+  resolveOld(old);
+  assert.deepEqual(await pending, old);
+  const retry = engine.deduplicateSend("s1", "pending", async () => assert.fail("lost new pending send"));
+  resolveNew(fresh);
+  assert.deepEqual(await Promise.all([next, retry]), [fresh, fresh]);
+});
+
 test("Rejected concurrent send attempts can be retried", async () => {
   const engine = new AapSessionEngine();
   engine.registerSession(sampleSession());

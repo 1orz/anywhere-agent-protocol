@@ -2120,7 +2120,7 @@ test("ACP unpromoted draft session is closed on adapter.close() when supportsClo
   assert.deepEqual(closedIds, ["abandoned_draft_1"]);
 });
 
-test("ACP initialCatalog skips cold probe, passive session/load learns catalog, and auth_required probes fresh after authenticate", async () => {
+test("ACP initialCatalog skips cold probe, passive session/load isolates defaults, and auth_required probes fresh after authenticate", async () => {
   // 1. Seeded initialCatalog skips session/new entirely
   {
     const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
@@ -2161,7 +2161,7 @@ test("ACP initialCatalog skips cold probe, passive session/load learns catalog, 
     await adapter.close();
   }
 
-  // 2. Opening an existing session via session/load teaches inspectContext passively (zero session/new)
+  // 2. A historical selection is not a default. Probe once, then keep the baseline isolated.
   {
     const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
     let newCalls = 0;
@@ -2183,17 +2183,35 @@ test("ACP initialCatalog skips cold probe, passive session/load learns catalog, 
           };
         case "session/new":
           newCalls += 1;
-          return { sessionId: "should_not_run" };
+          return {
+            sessionId: "fresh",
+            configOptions: [
+              { id: "model", name: "Model", currentValue: "new-m", options: [{ value: "new-m", name: "New" }] },
+              { id: "mode", name: "Mode", currentValue: "ask", options: [{ value: "ask", name: "Ask" }] },
+            ],
+          };
         default:
           return {};
       }
     });
-    const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "passive" });
+    const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "passive", probeSettleMs: 0 });
     await adapter.getSessions({}, {});
     await adapter.getSnapshot({ session_id: "hist_1" }, {});
     const res = await adapter.inspectContext({ cwd: os.tmpdir() }, {});
-    assert.equal(newCalls, 0);
-    assert.equal(res.selections.find((s) => s.id === "model")?.value, "hist-m");
+    assert.equal(newCalls, 1);
+    assert.deepEqual(res.selections.map(s => s.value), ["new-m", "ask"]);
+    assert.equal((await adapter.getSession({ session_id: "hist_1" }, {})).session.selections[0]?.value, "hist-m");
+    await adapter.createSession({ cwd: os.tmpdir() }, {});
+    mockAgentConn.notify("session/update", {
+      sessionId: "hist_1", update: { sessionUpdate: "config_option_update", configOptions: [
+        { id: "model", name: "Model", currentValue: "hist-m2" },
+        { id: "mode", name: "Mode", currentValue: "yolo" },
+      ] },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual((await adapter.getSession({ session_id: "hist_1" }, {})).session.selections.map(s => s.value), ["hist-m2", "yolo"]);
+    assert.deepEqual((await adapter.inspectContext({}, {})).selections, res.selections);
+    assert.equal(newCalls, 1);
     await adapter.close();
   }
 
@@ -2827,4 +2845,90 @@ test("ACP v1 CodeBuddy replayFrom hydration, auth/status guard, idempotent cance
   } finally {
     await adapter.close();
   }
+});
+
+function selectionOptions(model = "large", mode = "ask") {
+  const choices = (...values: string[]) => values.map(value => ({ value, name: value }));
+  return [
+    { configId: "provider", category: "model", name: "Model", currentValue: model, options: choices("large", "small") },
+    { id: "policy", category: "mode", name: "Mode", currentValue: mode, options: choices("ask", "yolo") },
+    { id: "locked", name: "Locked", type: "boolean", currentValue: false, _meta: { disabled: true } },
+    { id: "fast", name: "Fast", type: "boolean", currentValue: false },
+    { id: "effort", name: "Effort", currentValue: model === "large" ? "high" : "low",
+      options: model === "large" ? choices("high", "max") : choices("low") },
+  ];
+}
+
+test("ACP handles legacy model and mode notifications on configOptions for drafts and live sessions", async (t) => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const sessionId = "mixed";
+  mockAgentConn.onRequest(async method => {
+    if (method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
+    if (method === "session/new") return { sessionId, configOptions: selectionOptions() };
+    throw new Error(`Unexpected request ${method}`);
+  });
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "mixed", probeSettleMs: 0 });
+  t.after(() => adapter.close());
+  const inspect = () => adapter.inspectContext({ cwd: os.tmpdir() }, {});
+  const notify = async (currentModelId: string, currentModeId: string) => {
+    mockAgentConn.notify("session/update", { sessionId, update: { sessionUpdate: "current_model_update", currentModelId } });
+    mockAgentConn.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await inspect();
+  await notify("small", "yolo");
+  const draft = (await inspect()).selections;
+  assert.deepEqual(draft.slice(0, 2).map(s => s.value), ["small", "yolo"]);
+  assert.equal(draft[1]?.tone, "danger");
+  const created = await adapter.createSession({ cwd: os.tmpdir() }, {});
+  assert.deepEqual(created.session.selections, draft);
+  await notify("large", "ask");
+  const live = (await adapter.getSession({ session_id: sessionId }, {})).session.selections;
+  assert.deepEqual(live.slice(0, 2).map(s => s.value), ["large", "ask"]);
+  assert.deepEqual((await inspect()).selections, draft);
+});
+
+test("ACP buffers early and delayed setup, skips disabled/no-op writes and rechecks effort after switching models", async (t) => {
+  const { adapterConn, mockAgentConn } = createDuplexJsonRpcPair();
+  const writes: string[] = [];
+  let count = 0;
+  const config = (sessionId: string, model = "large") => mockAgentConn.notify("session/update", {
+    sessionId, update: { sessionUpdate: "config_option_update", configOptions: selectionOptions(model) },
+  });
+  mockAgentConn.onRequest(async (method, raw) => {
+    const params = raw as { sessionId: string; configId: string; value: string };
+    if (method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
+    if (method === "session/new") {
+      const sessionId = `direct-${++count}`;
+      if (count === 1) config(sessionId);
+      else setTimeout(() => config(sessionId), 5);
+      return { sessionId };
+    }
+    if (method === "session/set_config_option") {
+      writes.push(`${params.sessionId}/${params.configId}/${params.value}`);
+      if (params.configId !== "provider" || params.value !== "small") {
+        throw new JsonRpcRemoteError({ code: -32602, message: "disabled, redundant or stale" });
+      }
+      if (params.sessionId === "direct-1") {
+        setTimeout(() => config(params.sessionId, "small"), 5);
+        return {};
+      }
+      return { configOptions: selectionOptions("small").filter(o => o.id !== "effort") };
+    }
+    throw new Error(`Unexpected request ${method}`);
+  });
+  const adapter = await AcpAgentAdapter.connect(adapterConn, { agentId: "delayed" });
+  t.after(() => adapter.close());
+  const create = () => adapter.createSession({ selections: {
+    effort: "max", fast: false, locked: true, provider: "small", policy: "ask",
+  } }, {});
+  const [first, second] = await Promise.all([create(), create()]);
+  assert.deepEqual(writes.sort(), ["direct-1/provider/small", "direct-2/provider/small"]);
+  assert.deepEqual(first.session.selections.map(s => s.value), ["small", "ask", false, false, "low"]);
+  assert.deepEqual(second.session.selections.map(s => s.value), ["small", "ask", false, false]);
+  const preview = await adapter.inspectContext({ draft_selections: { provider: "small", locked: true, effort: "invalid" } }, {});
+  assert.deepEqual(preview.selections.map(s => s.value), ["small", "ask", false, false, undefined]);
+  assert.deepEqual((await adapter.inspectContext({}, {})).selections.map(s => s.value), ["large", "ask", false, false, "high"]);
+  await assert.rejects(adapter.setSelections({ session_id: first.session.id, values: { locked: true } }, {}), { code: "invalid_argument" });
+  await assert.rejects(adapter.setSelections({ session_id: first.session.id, values: { typo: true } }, {}), { code: "invalid_argument" });
 });

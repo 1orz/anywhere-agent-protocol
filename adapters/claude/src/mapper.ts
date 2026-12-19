@@ -60,37 +60,35 @@ export function buildPreSessionSelections(
   defaultMode: string = "default",
 ): Selection[] {
   const selections: Selection[] = [];
-  // "default" means "follow the CLI's configured default", which a picker cannot show; a session always names a
-  // concrete model, so the entry is dropped and the first concrete one is the fallback.
-  const concrete = models.filter((m) => m.value !== "default");
-  const pool = concrete.length > 0 ? concrete : models;
+  const pool = [...models];
+  const wanted = typeof draft.model === "string" ? draft.model : undefined;
+  const selected = pool.find(m => m.value === wanted) ?? pool.find(m => m.value === "default");
   if (pool.length > 0) {
-    const wanted = typeof draft.model === "string" ? draft.model : undefined;
-    const selected = pool.find((m) => m.value === wanted) ?? pool[0]!;
     selections.push({
       id: "model",
       kind: "single",
       role: "model",
       label: "Model",
       placement: "primary",
-      value: selected.value,
+      ...(selected ? { value: selected.value } : {}),
       options: pool.map((m) => ({
         value: m.value,
-        label: modelLabel(m),
+        label: m.value === "default" ? m.displayName : modelLabel(m),
         ...(m.description ? { description: m.description } : {}),
       })),
     });
-    const levels = selected.supportsEffort ? (selected.supportedEffortLevels ?? []) : [];
+    const levels = selected?.supportsEffort ? (selected.supportedEffortLevels ?? []) : [];
     if (levels.length > 0) {
-      const wantedEffort = typeof draft.effort === "string" ? draft.effort : undefined;
-      const chosen = wantedEffort && levels.includes(wantedEffort as never) ? wantedEffort : levels.includes("high") ? "high" : levels[0]!;
+      // The SDK advertises supported levels, but no default. Leave the flag unset when Claude decides.
+      const wantedEffort = draft.effort ?? draft.thought_level;
+      const chosen = levels.find(level => level === wantedEffort);
       selections.push({
         id: "effort",
         kind: "single",
         role: "effort",
         label: "Effort",
         placement: "primary",
-        value: chosen,
+        ...(chosen ? { value: chosen } : {}),
         options: levels.map((l) => ({ value: l, label: EFFORT_LABELS[l] ?? l })),
       });
     }

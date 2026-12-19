@@ -37,7 +37,7 @@ interface Harness {
 async function setup(options: Partial<ClaudeAdapterOptions> = {}): Promise<Harness> {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-adapter-')));
   const fake = new FakeSdk();
-  const adapter = await ClaudeAgentAdapter.connect({ defaultCwd: root, sdk: fake.sdk, ...options });
+  const adapter = await ClaudeAgentAdapter.connect({ defaultCwd: root, sdk: fake.sdk, claudeConfigDir: path.join(root, "config"), env: { ANTHROPIC_MODEL: "", CLAUDE_CODE_EFFORT_LEVEL: "" }, ...options });
   cleanups.push(async () => {
     await adapter.close();
     rmSync(root, { recursive: true, force: true });
@@ -83,12 +83,12 @@ describe('ClaudeAgentAdapter — catalog', () => {
     const ids = insp.selections.map((s) => s.id);
     assert.deepEqual(ids, ['model', 'effort', 'mode']);
     assert.equal(insp.commands[0]!.name, 'review');
-    // "default" follows the CLI's configured default and is never offered; the first concrete model is picked.
     const model = insp.selections.find((s) => s.id === 'model')!;
-    assert.deepEqual((model.options ?? []).map((o) => o.value), ['smart', 'fast']);
+    assert.deepEqual((model.options ?? []).map((o) => o.value), ['default', 'smart', 'fast']);
     // The version comes from the wire id, so the menu never shows a bare family name.
-    assert.deepEqual((model.options ?? []).map((o) => o.label), ['Sonnet 5.5', 'Fast']);
-    assert.equal(model.value, 'smart');
+    assert.deepEqual((model.options ?? []).map((o) => o.label), ['Default', 'Sonnet 5.5', 'Fast']);
+    assert.equal(model.value, 'default');
+    assert.equal(insp.selections.find(s => s.id === 'effort')?.value, undefined);
 
     const fast = await adapter.inspectContext({ cwd, draft_selections: { model: 'fast' } }, ctx);
     assert.deepEqual(fast.selections.map((s) => s.id), ['model', 'mode']);
@@ -643,6 +643,54 @@ describe('ClaudeAgentAdapter — turns', () => {
     assert.equal(snap.turns.length, 2);
   });
 
+  it('uses user, project and local defaults for both the draft and the first SDK query', async () => {
+    const h = await setup();
+    const user = path.join(h.cwd, 'config');
+    const project = path.join(h.cwd, '.claude');
+    mkdirSync(user);
+    mkdirSync(project);
+    writeFileSync(path.join(user, 'settings.json'), JSON.stringify({ model: 'fast', effortLevel: 'high' }));
+    const inspect = async () => (await h.adapter.inspectContext({ cwd: h.cwd }, ctx)).selections.map(s => s.value);
+    assert.deepEqual(await inspect(), ['fast', 'default']);
+    writeFileSync(path.join(project, 'settings.json'), JSON.stringify({ model: 'claude-sonnet-5-5', effortLevel: 'low' }));
+    assert.deepEqual(await inspect(), ['smart', 'low', 'default']);
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'a', parts: text('hi') } }, ctx);
+    assert.deepEqual(session.selections.map(s => s.value), await inspect());
+    assert.equal(h.fake.last().options.model, 'smart');
+    assert.equal(h.fake.last().options.effort, 'low');
+    writeFileSync(path.join(project, 'settings.local.json'), JSON.stringify({ env: { ANTHROPIC_MODEL: 'private-model' } }));
+    assert.deepEqual(await inspect(), ['private-model', 'default']);
+    const custom = await h.adapter.createSession({ cwd: h.cwd }, ctx);
+    assert.deepEqual(custom.session.selections.map(s => s.value), await inspect());
+    assert.deepEqual((await h.adapter.inspectContext({ cwd: user }, ctx)).selections.map(s => s.value), ['fast', 'default']);
+  });
+
+  it('leaves implicit defaults to the SDK and validates all changes against the target model before mutation', async () => {
+    const h = await setup();
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'a', parts: text('hi') } }, ctx);
+    await idle(h, session.id);
+    const q = h.fake.last();
+    assert.equal(q.options.model, undefined);
+    assert.equal(q.options.effort, undefined);
+    const session_id = session.id;
+    await h.adapter.setSelections({ session_id, values: { model: 'fast' } }, ctx);
+    const before = (await snapshot(h, session_id)).session.selections;
+    const calls = q.calls.length;
+    await assert.rejects(h.adapter.setSelections({ session_id, values: { model: 'smart', effort: 'bogus' } }, ctx), { code: 'invalid_argument' });
+    await assert.rejects(h.adapter.setSelections({ session_id, values: { mode: 'plan', model: 'fast', effort: 'low' } }, ctx), { code: 'invalid_argument' });
+    assert.equal(q.calls.length, calls);
+    assert.deepEqual((await snapshot(h, session_id)).session.selections, before);
+    const result = await h.adapter.setSelections({ session_id, values: { effort: 'low', model: 'smart' } }, ctx);
+    assert.deepEqual(result.selections.map(s => s.value), ['smart', 'low', 'default']);
+    assert.deepEqual(q.calls.slice(calls), ['setModel:smart', 'applyFlagSettings:{"effortLevel":"low"}']);
+    await h.adapter.setSelections({ session_id, values: { thought_level: 'high', model: 'default' } }, ctx);
+    assert.deepEqual(q.calls.slice(-2), ['setModel:undefined', 'applyFlagSettings:{"effortLevel":"high"}']);
+    q.setPermissionMode = async () => { throw new Error('denied'); };
+    await assert.rejects(h.adapter.setSelections({ session_id, values: { model: 'smart', mode: 'plan' } }, ctx), /denied/);
+    assert.deepEqual(q.calls.slice(-2), ['setModel:smart', 'setModel:undefined']);
+    assert.deepEqual((await snapshot(h, session_id)).session.selections.map(s => s.value), ['default', 'high', 'default']);
+  });
+
   it('switches model and mode via setSelections', async () => {
     const h = await setup();
     const { session } = await h.adapter.createSession({ cwd: h.cwd, selections: { model: 'default' }, initial_send: { client_msg_id: 'c1', parts: text('hi') } }, ctx);
@@ -704,6 +752,21 @@ describe('ClaudeAgentAdapter — fork & rewind', () => {
     const snap = await snapshot(h, fork.id);
     assert.equal(snap.turns.length, 1);
     assert.equal(snap.turns[0]!.id, 'u1');
+  });
+
+  it('preflights zero-turn conversation rewind before touching files and preserves files-only rewind', async () => {
+    const h = await setup();
+    const session_id = 'zero';
+    await addDisk(h, { id: session_id, cwd: h.cwd, messages: [userMsg('u1', 'one'), assistantMsg('a1', 'ONE')] });
+    const before = await snapshot(h, session_id);
+    for (const mode of [undefined, 'conversation', 'both'] as const) {
+      await assert.rejects(h.adapter.rewindSession({ session_id, after_turn_id: null, mode }, ctx), { code: 'unsupported_capability' });
+    }
+    assert.ok(!h.fake.queries.some(q => q.calls.some(c => c.startsWith('rewindFiles:'))));
+    const files = await h.adapter.rewindSession({ session_id, after_turn_id: null, mode: 'files' }, ctx);
+    assert.equal(files.epoch, before.epoch);
+    assert.ok(h.fake.last().calls.includes('rewindFiles:u1'));
+    assert.deepEqual((await snapshot(h, session_id)).turns, before.turns);
   });
 
   it('rewinds only the conversation of a stored session and resumes at the kept message', async () => {

@@ -2,6 +2,11 @@
 
 ## 未发布
 
+- Claude Code 新对话会沿用本机和项目的模型与思考设置，同时更改多项设置时会先检查所有选项。回退对话需要至少保留一轮，无法回退时不会先改动文件。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
+- Pi 的思考等级会随模型变化。首次发送、后台重启或回退到空对话后，已选的模型、思考等级和自动压缩设置仍然有效，用量只统计当前分支。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
+- ACP 历史对话的设置不会再改变新对话的默认选项。修复创建时因配置延迟、选项已禁用或重复设置相同值而失败的问题。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
+- 重置时间线后，重试发送不会再返回已回退消息的旧结果。（[#27](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/27)）
+
 - Codex 可通过实验性本机代理接入桌面端正在运行的对话，跟随输出、追加指令和处理审批。断线重连后可继续查看对话。修复停止后因迟到的工具结果而无法继续发送的问题，子代理也能恢复。新建对话会保留计划模式并按配置选择模型和思考强度，继续历史对话不会自动提高权限。回退到空对话会清除旧用量和子代理记录。桌面新对话和子代理输出可实时查看，排队的纯文本消息可以修改，队列顺序也可以调整。支持技能、代码审查、计划模式、桌面队列同步、子代理控制、后台终端管理、目标管理和回退对话历史，回退不会更改文件。其他客户端占用的对话仍可只读查看。子代理执行或等待审批时后台保持运行。提前发送队列消息时遇到原轮次结束，消息可在新轮次继续发送。（[#25](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/25)）
 
 - 宿主可以为 Codex 新对话开启首轮自动命名。生成标题会额外调用一次模型，并保留手动指定的名字。首轮极快返回时也能正确处理完成事件。（[046f32f1](https://github.com/anywhere-labs/anywhere-agent-protocol/commit/046f32f1d76c2d1347006b808f5e0144252d50e1)）

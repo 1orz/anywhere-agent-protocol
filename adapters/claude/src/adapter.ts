@@ -282,6 +282,7 @@ interface SessionState {
   /** Native ids of the folded compaction chain, oldest first (`id` is the first one). */
   chain: string[];
   model?: string;
+  extraModel?: ModelInfo;
   effort?: string;
   mode: PermissionMode;
   /** The session has a transcript on disk, so the next process resumes it instead of creating it. */
@@ -546,13 +547,10 @@ export class ClaudeAgentAdapter implements AapHandler {
           accountInfo?.email?.trim() ||
           accountInfo?.organization?.trim() ||
           (accountInfo?.apiKeySource?.trim() ? "API Key" : undefined);
-        // "default" follows the CLI's configured default instead of naming a model; a picker always shows a
-        // concrete choice, so it is dropped here and the first concrete model is the fallback everywhere.
-        const concreteModels = init.models.filter((m) => m.value !== "default");
         const contextLimit = await this.readContextLimit(q);
         const next: ClaudeCatalog = {
           at: Date.now(),
-          models: concreteModels.length > 0 ? concreteModels : init.models,
+          models: init.models,
           commands,
           authenticated,
           ...(version ? { version } : {}),
@@ -621,7 +619,8 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   protected selectionsFor(st: SessionState): Selection[] {
-    return buildPreSessionSelections(this.catalog?.models ?? [], {
+    const models = this.catalog?.models ?? [];
+    return buildPreSessionSelections(st.extraModel ? [...models, st.extraModel] : models, {
       ...(st.model ? { model: st.model } : {}),
       ...(st.effort ? { effort: st.effort } : {}),
       mode: st.mode,
@@ -692,7 +691,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         const defaultModeFor = async (dir: string): Promise<PermissionMode> => {
           const cached = defaultModeByCwd.get(dir);
           if (cached) return cached;
-          const resolved = await this.readDefaultPermissionMode(dir);
+          const resolved = (await this.readDefaults(dir)).mode;
           defaultModeByCwd.set(dir, resolved);
           return resolved;
         };
@@ -816,7 +815,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   private async claudeProjects(): Promise<string[]> {
     const now = Date.now();
     if (this.projectsCache && now - this.projectsCache.at < 30_000) return this.projectsCache.dirs;
-    const root = this.options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+    const root = this.options.claudeConfigDir ?? this.options.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
     let dirs: string[] = [];
     try {
       const entries = await readdir(join(root, "projects"), { withFileTypes: true });
@@ -1054,39 +1053,68 @@ export class ClaudeAgentAdapter implements AapHandler {
     );
   }
 
-  /** Reads `permissions.defaultMode` from Claude user & project settings (project-local > project > user). */
-  protected async readDefaultPermissionMode(cwd: string): Promise<PermissionMode> {
-    const configRoot = this.options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+  /** Resolve settings per cwd, without leaking project overrides into the shared SDK catalog. */
+  protected async readDefaults(cwd: string): Promise<{ mode: PermissionMode; model?: string; effort?: string }> {
+    const configRoot = this.options.claudeConfigDir ?? this.options.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
     const candidates = [
       join(configRoot, "settings.json"),
       join(cwd, ".claude", "settings.json"),
       join(cwd, ".claude", "settings.local.json"),
     ];
-    let resolved: PermissionMode = "default";
+    let mode: PermissionMode = "default";
+    let model: string | undefined;
+    let envModel: string | undefined;
+    let effort: string | undefined;
+    const string = (v: unknown) => typeof v === "string" ? v.trim() || undefined : undefined;
     for (const file of candidates) {
       try {
         const raw = JSON.parse(await readFile(file, "utf8")) as unknown;
         if (!isRec(raw)) continue;
+        const env = isRec(raw.env) ? raw.env : {};
+        envModel = string(env.ANTHROPIC_MODEL) ?? string(raw.ANTHROPIC_MODEL) ?? envModel;
+        model = string(raw.model) ?? model;
+        effort = string(raw.effortLevel) ?? effort;
         const perms = isRec(raw.permissions) ? raw.permissions : null;
         if (perms && isMode(perms.defaultMode)) {
-          resolved = perms.defaultMode;
+          mode = perms.defaultMode;
         }
       } catch {
         // Missing or unreadable settings file; keep current default.
       }
     }
-    return resolved;
+    const env = { ...process.env, ...this.options.env };
+    return {
+      mode,
+      model: string(env.ANTHROPIC_MODEL) ?? envModel ?? model,
+      effort: string(env.CLAUDE_CODE_EFFORT_LEVEL) ?? effort,
+    };
+  }
+
+  protected async initialSelections(models: ModelInfo[], cwd: string, draft: Record<string, SelectionValue> = {}) {
+    const defaults = await this.readDefaults(cwd);
+    const configured = defaults.model;
+    const match = configured && (models.find(m => m.value === configured) ??
+      models.find(m => m.value !== "default" && m.resolvedModel === configured));
+    // A custom provider's explicit model may not be advertised by the SDK.
+    const extra = configured && !match ? { value: configured, displayName: configured, description: "" } : undefined;
+    const pool = extra ? [...models, extra] : models;
+    const model = pool.find(m => m.value === draft.model)?.value ?? (match ? match.value : configured);
+    const effort = draft.effort ?? draft.thought_level ?? defaults.effort;
+    const selections = buildPreSessionSelections(pool, {
+      ...draft, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+    }, defaults.mode);
+    return { selections, extra };
   }
 
   async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {
     const catalog = await this.loadCatalog();
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
-    const defaultMode = await this.readDefaultPermissionMode(cwd);
+    const { selections } = await this.initialSelections(catalog.models, cwd, params.draft_selections);
     return {
       agent: this.agentRef(),
       cwd,
       capabilities: buildClaudeCapabilities({ running: false, checkpointing: true }),
-      selections: buildPreSessionSelections(catalog.models, params.draft_selections ?? {}, defaultMode),
+      selections,
       commands: catalog.commands,
     };
   }
@@ -1137,14 +1165,13 @@ export class ClaudeAgentAdapter implements AapHandler {
     const id = randomUUID();
     const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
     const st = this.newState(id, cwd, false);
-    const defaultMode = await this.readDefaultPermissionMode(cwd);
-    const wanted = params.selections ?? {};
-    const selections = buildPreSessionSelections(catalog.models, wanted, defaultMode);
+    const { selections, extra } = await this.initialSelections(catalog.models, cwd, params.selections);
+    st.extraModel = extra;
     const pick = (sid: string): string | undefined => {
       const value = selections.find((s) => s.id === sid)?.value;
       return typeof value === "string" ? value : undefined;
     };
-    st.model = pick("model") ?? catalog.models[0]?.value;
+    st.model = pick("model");
     st.effort = pick("effort");
     const mode = pick("mode");
     if (isMode(mode)) st.mode = mode;
@@ -1226,6 +1253,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     await this.sdk.tagSession(forked.sessionId, AA_FORK_TAG, { dir: st.cwd }).catch(() => undefined);
     const next = this.newState(forked.sessionId, st.cwd, true);
     next.model = st.model;
+    next.extraModel = st.extraModel;
     next.effort = st.effort;
     next.mode = st.mode;
     const now = new Date().toISOString();
@@ -1262,6 +1290,15 @@ export class ClaudeAgentAdapter implements AapHandler {
     const dropped = turns.slice(keepIdx + 1);
     if (dropped.length === 0) return { epoch: this.engine.getEpoch(st.id) };
 
+    if (mode !== "files" && keepIdx === -1) {
+      throw new AapError(
+        "unsupported_capability",
+        "Claude cannot rewind to before the first message; start a new conversation instead",
+      );
+    }
+    const resumeAt = keepIdx >= 0 ? st.lastUuid.get(turns[keepIdx]!.id) : undefined;
+    if (mode !== "files" && !resumeAt) throw new AapError("invalid_argument", "This turn cannot be used as a rewind point");
+
     if (mode !== "conversation") {
       // Files go back to how they were when the first dropped turn's prompt arrived.
       const anchor = dropped.map((t) => (isRec(t.ext) ? t.ext["claude/user_uuid"] : undefined)).find((u) => typeof u === "string");
@@ -1276,14 +1313,6 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     if (mode === "files") return { epoch: this.engine.getEpoch(st.id) };
 
-    if (keepIdx === -1) {
-      throw new AapError(
-        "unsupported_capability",
-        "Claude cannot rewind to before the first message; start a new conversation instead",
-      );
-    }
-    const resumeAt = st.lastUuid.get(turns[keepIdx]!.id);
-    if (!resumeAt) throw new AapError("invalid_argument", "This turn cannot be used as a rewind point");
     // The truncation takes effect when the next process resumes at that message, so drop the running one.
     this.closeLive(st);
     st.resumeAt = resumeAt;
@@ -1451,8 +1480,6 @@ export class ClaudeAgentAdapter implements AapHandler {
     if (st.starting) return st.starting;
     st.starting = (async () => {
       await this.assertWorkingDirectory(st.cwd);
-      // The picker never offers "default"; a session without an explicit choice runs the first concrete model.
-      if (!st.model) st.model = this.catalog?.models[0]?.value;
       const input = new InputQueue<SDKUserMessage>();
       const abort = new AbortController();
       const q = this.sdk.query({
@@ -1462,7 +1489,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           abortController: abort,
           ...(st.exists ? { resume: st.nativeId ?? st.id } : { sessionId: st.id }),
           ...(st.exists && st.resumeAt ? { resumeSessionAt: st.resumeAt } : {}),
-          ...(st.model ? { model: st.model } : {}),
+          ...(st.model && st.model !== "default" ? { model: st.model } : {}),
           ...(st.effort ? { effort: st.effort } : {}),
           permissionMode: st.mode,
           allowDangerouslySkipPermissions: true,
@@ -1769,34 +1796,49 @@ export class ClaudeAgentAdapter implements AapHandler {
     _ctx: CallOptions,
   ): Promise<{ selections: Selection[] }> {
     const st = this.state(params.session_id);
-    const catalog = await this.loadCatalog();
-    for (const [id, value] of Object.entries(params.values)) {
-      if (typeof value !== "string") throw new AapError("invalid_argument", `Selection ${id} takes a single value`);
-      if (id === "model") {
-        if (!catalog.models.some((m) => m.value === value)) throw new AapError("invalid_argument", `Unknown model: ${value}`);
-        if (st.live) await st.live.q.setModel(value);
-        st.model = value;
-        // Effort levels belong to the model: fall back to one the new model has.
-        const next = buildPreSessionSelections(catalog.models, { model: value, ...(st.effort ? { effort: st.effort } : {}) });
-        const effort = next.find((s) => s.id === "effort")?.value;
-        const resolved = typeof effort === "string" ? effort : undefined;
-        if (resolved !== st.effort) {
-          st.effort = resolved;
-          if (st.live && resolved) await st.live.q.applyFlagSettings({ effortLevel: resolved as never });
-        }
-      } else if (id === "effort") {
-        const allowed = this.selectionsFor(st).find((s) => s.id === "effort")?.options ?? [];
-        if (!allowed.some((o) => o.value === value)) throw new AapError("invalid_argument", `Unknown effort level: ${value}`);
-        if (st.live) await st.live.q.applyFlagSettings({ effortLevel: value as never });
-        st.effort = value;
-      } else if (id === "mode") {
-        if (!isMode(value)) throw new AapError("invalid_argument", `Unknown permission mode: ${value}`);
-        if (st.live) await st.live.q.setPermissionMode(value);
-        st.mode = value;
-      } else {
-        throw new AapError("invalid_argument", `Unknown selection: ${id}`);
+    await this.loadCatalog();
+    const { values } = params;
+    for (const [id, value] of Object.entries(values)) {
+      if (!["model", "mode", "effort", "thought_level"].includes(id) || typeof value !== "string") {
+        throw new AapError("invalid_argument", `Invalid selection: ${id}`);
       }
     }
+    if (values.effort !== undefined && values.thought_level !== undefined && values.effort !== values.thought_level) {
+      throw new AapError("invalid_argument", "Conflicting effort levels");
+    }
+    const model = typeof values.model === "string" ? values.model : st.model;
+    const mode = values.mode ?? st.mode;
+    if (!isMode(mode)) throw new AapError("invalid_argument", `Unknown permission mode: ${mode}`);
+    const next = this.selectionsFor({ ...st, model });
+    if (values.model !== undefined && next.find(s => s.id === "model")?.value !== model) {
+      throw new AapError("invalid_argument", `Unknown model: ${model}`);
+    }
+    const levels = next.find(s => s.id === "effort")?.options ?? [];
+    const requested = values.effort ?? values.thought_level;
+    const effort = levels.find(o => o.value === (requested ?? st.effort))?.value;
+    if (requested !== undefined && !effort) throw new AapError("invalid_argument", `Unknown effort level: ${requested}`);
+
+    const q = st.live?.q;
+    if (q) {
+      const undo: Array<() => Promise<void>> = [];
+      const setModel = (value?: string) => q.setModel(value === "default" ? undefined : value);
+      const setEffort = (value?: string) => q.applyFlagSettings({ effortLevel: (value ?? null) as sdk.EffortLevel | null });
+      try {
+        if (model !== st.model) {
+          await setModel(model);
+          undo.push(() => setModel(st.model));
+        }
+        if (effort !== st.effort) {
+          await setEffort(effort);
+          undo.push(() => setEffort(st.effort));
+        }
+        if (mode !== st.mode) await q.setPermissionMode(mode);
+      } catch (error) {
+        for (const rollback of undo.reverse()) await rollback().catch(() => undefined);
+        throw error;
+      }
+    }
+    Object.assign(st, { model, effort, mode });
     return { selections: this.syncHeader(st).selections };
   }
 
