@@ -131,6 +131,7 @@ export interface AgySessionModeState {
 }
 
 export interface AgyAvailableCommand {
+  builtin?: boolean;
   name: string;
   description?: string;
   input?: { hint?: string } | null;
@@ -187,6 +188,8 @@ export interface AgyInitializeResult {
 }
 
 export interface AgySessionListEntry {
+  nativeMode?: import("./store.js").AgyPermissionPreset;
+  archived?: boolean;
   sessionId: string;
   cwd?: string;
   title?: string | null;
@@ -196,12 +199,18 @@ export interface AgySessionListEntry {
 }
 
 export interface AgySessionSetupResult {
+  nativeMode?: import("./store.js").AgyPermissionPreset;
+  allowedModes?: import("./store.js").AgyPermissionPreset[];
+  mimeTypes?: string[];
+  supportsRevert?: boolean;
   sessionId?: string;
   cwd?: string;
   title?: string | null;
   models?: {
-    availableModels?: Array<{ modelId: string; name: string }>;
+    availableModels?: Array<{ modelId: string; name: string; family?: string; familyName?: string;
+      effort?: string; effortName?: string; description?: string; mimeTypes?: string[] }>;
     currentModelId?: string;
+    defaultModelId?: string;
   } | null;
   modes?: AgySessionModeState | null;
   configOptions?: AgySessionConfigOption[] | null;
@@ -323,6 +332,8 @@ export interface AgyModelFamily {
   name: string;
   thoughtLevels: string[];
   defaultThoughtLevel?: string;
+  /** Native default variant in this family, cached independently of the open conversation. */
+  defaultModelId?: string;
 }
 
 export interface AgyCustomAgentEntry {

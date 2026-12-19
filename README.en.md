@@ -40,7 +40,7 @@ Packages:
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code adapter, driven through the Claude Agent SDK |
 | `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex adapter, driven through the `codex app-server` JSON-RPC protocol |
-| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity adapter, driven through `agy acp` plus the local data directory |
+| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity adapter, using native Connect RPC, Sidecar, interactive questions, slash commands and local history, with plans, subagent controls, branching and rewind |
 | `@anywhere-labs/aap-adapter-pi` | [`adapters/pi/`](adapters/pi/README.md) | Pi adapter, driven through `pi --mode rpc` plus zero-process JSONL session trees, permission/plan modes, and Project Trust |
 
 ---
@@ -190,7 +190,7 @@ yarn --cwd examples/meshcall start
 | `@anywhere-labs/aap-adapter-acp` | Done | ACP v2 / v1 negotiation, plans and subagents mapped to slots, child-slot approval bubbling |
 | `@anywhere-labs/aap-adapter-claude` | Done | Built on the Claude Agent SDK; send / queue / steer / interrupt, fork, rewind (conversation and files), plan review, model / effort / permission-mode selections |
 | `@anywhere-labs/aap-adapter-codex` | Done | Reuses Codex CLI / app threads and history through `codex app-server`. Supports approvals, blocking prompts and async forms that can be answered later. Falls back to read-only access when another process holds the thread. |
-| `@anywhere-labs/aap-adapter-agy` | Done | Built on `agy acp`; CLI and Desktop data directories, local transcript fallback hydration, plans / subagents / documents mapped to slots |
+| `@anywhere-labs/aap-adapter-agy` | Done | Native desktop handoff, CLI and Desktop data directories, local transcript fallback hydration, plans / subagents / documents mapped to slots, with plans, subagent controls, branching and rewind |
 | `@anywhere-labs/aap-adapter-pi` | Done | Built on `pi --mode rpc` plus zero-process JSONL trees; tree rewind / inclusive turn fork, permission and plan review, Project Trust interaction, dynamic vision capability, and extension event bridging |
 | `conformance` | Done | One test suite run over four transports (including the encrypted tunnel) |
 | `packages/aap-py` (Python SDK) | Planned | Based on `uv` and Pydantic v2 |

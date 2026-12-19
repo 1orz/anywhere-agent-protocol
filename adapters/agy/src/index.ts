@@ -57,3 +57,7 @@ export {
   type AgyWorkerSpawnParams,
   type AgyWorkerSpawner,
 } from "./worker-pool.js";
+
+export { installAgySidecar, type PluginOptions } from "./native/plugin.js";
+export type { NativeOptions } from "./native/server.js";
+export type { Backend as AntigravityBackend } from "./native/connect.js";

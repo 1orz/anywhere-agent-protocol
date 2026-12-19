@@ -1,3 +1,7 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { NativeRuntime } from "./native/runtime.js";
+import type { NativeOptions } from "./native/server.js";
 import { AapError } from "@anywhere-labs/aap";
 
 import {
@@ -8,20 +12,26 @@ import {
 import { DEFAULT_PRIMARY_APP_DATA_DIR } from "./store.js";
 import type { AgyInitializeResult } from "./types.js";
 
-/**
- * Antigravity ACP only advertises third-party models (Claude Opus/Sonnet 5.5) when `clientInfo.name`
- * matches an approved IDE host. Defaulting to `JetBrains IDEA` unlocks the user's full account catalog.
- */
-export const DEFAULT_AGY_CLIENT_INFO = {
-  name: "JetBrains IDEA",
-  version: "2026.1",
-} as const;
+export function normalizeExtraAcpArgs(raw: readonly string[] = []) {
+  const extra: string[] = [];
+  let i = 0;
+  while (raw[i] === "acp") i++;
+  for (; i < raw.length; i++) {
+    const arg = raw[i]!;
+    if (/^--app[-_]data[-_]dir$/.test(arg)) {
+      if (raw[i + 1] && !raw[i + 1]!.startsWith("-")) i++;
+    } else if (!/^--app[-_]data[-_]dir=/.test(arg)) extra.push(arg);
+  }
+  return extra;
+}
+
+export const DEFAULT_AGY_CLIENT_INFO = { name: "Agents Anywhere", version: "0.1.0" } as const;
 
 export interface AgyWorkerInstance {
   readonly key: string;
   readonly appDataDir: string;
   readonly agentPersona?: string;
-  readonly rpc: AgyJsonRpcConnection;
+  readonly rpc: AgyJsonRpcConnection | NativeRuntime;
   readonly init: AgyInitializeResult;
   readonly openSessions: Set<string>;
 }
@@ -37,7 +47,9 @@ export interface AgyWorkerSpawnParams {
 export type AgyWorkerSpawner = (params: AgyWorkerSpawnParams) => AgyJsonRpcConnection;
 
 export interface AgyWorkerPoolOptions {
+  transport?: "native" | "acp";
   agyCommand: string;
+  native?: NativeOptions;
   /** Extra flags beyond `acp` (e.g. `--sandbox`, `--dangerously-skip-permissions`). */
   acpArgs?: readonly string[];
   primaryAppDataDir?: string;
@@ -48,7 +60,7 @@ export interface AgyWorkerPoolOptions {
   onStderr?: (line: string) => void;
   spawner?: AgyWorkerSpawner;
   /**
-   * `agy acp initialize` refreshes the account model catalog over the network and can stall for a
+   * `Antigravity initialize` refreshes the account model catalog over the network and can stall for a
    * long time on a cold or degraded connection; bound it so callers get a clear retryable error.
    * Defaults to 180s.
    */
@@ -68,7 +80,7 @@ export function buildWorkerKey(appDataDir: string, agentPersona?: string): strin
 }
 
 async function requestWithInitTimeout<T>(
-  rpc: AgyJsonRpcConnection,
+  rpc: AgyWorkerInstance["rpc"],
   method: string,
   params: unknown,
   timeoutMs: number,
@@ -84,7 +96,7 @@ async function requestWithInitTimeout<T>(
     return await rpc.request<T>(method, params, ac.signal);
   } catch (err) {
     if (timedOut) {
-      throw new AapError("internal", `agy acp ${method} timed out after ${Math.round(timeoutMs / 1000)}s`, {
+      throw new AapError("internal", `Antigravity ${method} timed out after ${Math.round(timeoutMs / 1000)}s`, {
         retryable: true,
         cause: err,
       });
@@ -95,32 +107,8 @@ async function requestWithInitTimeout<T>(
   }
 }
 
-function normalizeExtraAcpArgs(rawArgs?: readonly string[]): string[] {  if (!rawArgs || rawArgs.length === 0) return [];
-  const copy = [...rawArgs];
-  if (copy[0] === "acp") copy.shift();
-  const filtered: string[] = [];
-  for (let i = 0; i < copy.length; i++) {
-    const arg = copy[i]!;
-    if (arg === "--app-data-dir" || arg === "--app_data_dir") {
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--app-data-dir=") || arg.startsWith("--app_data_dir=")) {
-      continue;
-    }
-    filtered.push(arg);
-  }
-  return filtered;
-}
-
-/**
- * Manages one primary `agy acp` stdio worker (`antigravity-cli`) plus lazy on-demand workers for
- * secondary Antigravity app data directories (such as `antigravity` Desktop/IDE conversations)
- * or custom `--agent <persona>` sessions.
- */
 export class AgyWorkerPool {
   readonly primaryAppDataDir: string;
-  private readonly extraArgs: string[];
   private readonly workers = new Map<string, AgyWorkerInstance>();
   private readonly pendingSpawns = new Map<string, Promise<AgyWorkerInstance>>();
   private readonly recycling = new WeakSet<AgyWorkerInstance>();
@@ -129,7 +117,7 @@ export class AgyWorkerPool {
 
   constructor(private readonly options: AgyWorkerPoolOptions) {
     this.primaryAppDataDir = options.primaryAppDataDir ?? DEFAULT_PRIMARY_APP_DATA_DIR;
-    this.extraArgs = normalizeExtraAcpArgs(options.acpArgs);
+
   }
 
   setEnvOverlay(key: string, value: string): void {
@@ -139,7 +127,7 @@ export class AgyWorkerPool {
   getPrimary(): AgyWorkerInstance {
     const primary = this.workers.get(buildWorkerKey(this.primaryAppDataDir));
     if (!primary) {
-      throw new AapError("internal", "Primary Antigravity ACP worker is not started", { retryable: true });
+      throw new AapError("internal", "Primary Antigravity worker is not started", { retryable: true });
     }
     return primary;
   }
@@ -174,7 +162,7 @@ export class AgyWorkerPool {
     appDataDir: string,
     agentPersona?: string,
   ): Promise<AgyWorkerInstance> {
-    const args: string[] = ["acp", ...this.extraArgs];
+    const args: string[] = [];
     if (this.options.geminiDirFlag) {
       args.push("--gemini-dir", this.options.geminiDirFlag);
     }
@@ -200,10 +188,16 @@ export class AgyWorkerPool {
           cwd: this.options.defaultCwd,
           env: mergedEnv,
         })
-      : AgyJsonRpcConnection.spawn(this.options.agyCommand, args, {
-          cwd: this.options.defaultCwd,
+      : this.options.transport === "acp"
+        ? AgyJsonRpcConnection.spawn(this.options.agyCommand, ["acp", ...args, ...normalizeExtraAcpArgs(this.options.acpArgs)],
+          { cwd: this.options.defaultCwd, env: mergedEnv, onStderr: this.options.onStderr })
+        : new NativeRuntime({
+          appDataDir,
+          agyCommand: this.options.agyCommand,
+          geminiDir: this.options.geminiDirFlag ?? join(homedir(), ".gemini"),
+          native: this.options.native ?? {},
+          defaultCwd: this.options.defaultCwd,
           env: mergedEnv,
-          onStderr: this.options.onStderr,
         });
 
     const isPrimary = key === buildWorkerKey(this.primaryAppDataDir);
@@ -266,7 +260,7 @@ export class AgyWorkerPool {
         this.workers.delete(key);
       }
       if (isPrimary && !this.closed && !this.recycling.has(instance!)) {
-        this.options.onPrimaryExit?.(reason || "Antigravity ACP process exited");
+        this.options.onPrimaryExit?.(reason || "Antigravity process exited");
       }
     });
 
@@ -278,7 +272,7 @@ export class AgyWorkerPool {
   }
 
   /**
-   * Intentionally closes one worker so the next request spawns a fresh `agy acp` process (e.g.
+   * Intentionally closes one worker so the next request spawns a fresh `Antigravity` process (e.g.
    * after updating `settings.json`). Never triggers `onPrimaryExit`.
    */
   async recycleWorker(appDataDir = this.primaryAppDataDir, agentPersona?: string): Promise<void> {

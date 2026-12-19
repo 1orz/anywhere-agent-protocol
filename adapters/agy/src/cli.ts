@@ -3,7 +3,7 @@ import { serveStdio } from "@anywhere-labs/aap";
 
 import { AgyAgentAdapter, type AgyAdapterOptions } from "./adapter.js";
 
-const USAGE = `Usage: aap-adapter-agy [options] [-- <extra agy acp flags>]
+const USAGE = `Usage: aap-adapter-agy [options]
 
 Runs the Antigravity AAP v0.1 adapter over stdio (NDJSON AAP frames).
 
@@ -11,30 +11,22 @@ Options:
   --cwd <dir>              Default working directory for new sessions
   --agy-bin <path>         agy executable (default: agy)
   --gemini-dir <dir>       Gemini data root (default: ~/.gemini)
-  --app-data-dir <dir>     Primary Antigravity app data dir (default: antigravity-cli)
-  --agent-id <id>          Agent id advertised to clients (default: agy)
+  --app-data-dir <dir>     Primary data directory and target for new chats
+  --agent-id <id>          Agent id advertised to clients (default: antigravity)
   --agent-title <title>    Agent title advertised to clients (default: Antigravity)
-  --init-timeout-ms <n>    Bound for ACP initialize (default: 180000)
+  --transport <type>       native (default) or acp
+  --server <path>          Path to Antigravity language_server
+  --install-plugin         Install or update the local desktop Sidecar
+  --init-timeout-ms <n>    Initialization timeout (default: 180000)
   -h, --help               Show this help
-
-Flags after -- are passed to every 'agy acp' worker (e.g. -- --dangerously-skip-permissions).
 `;
 
 function parseArgs(argv: string[]): { options: AgyAdapterOptions; help: boolean } {
   const options: AgyAdapterOptions = {};
-  const extra: string[] = [];
-  let passthrough = false;
+  options.native = {};
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
-    if (passthrough) {
-      extra.push(arg);
-      continue;
-    }
-    if (arg === "--") {
-      passthrough = true;
-      continue;
-    }
     if (arg === "--help" || arg === "-h") {
       return { options, help: true };
     }
@@ -46,6 +38,18 @@ function parseArgs(argv: string[]): { options: AgyAdapterOptions; help: boolean 
     };
 
     switch (arg) {
+      case "--transport": {
+        const transport = takeValue();
+        if (transport !== "native" && transport !== "acp") throw new Error("Expected native or acp");
+        options.transport = transport;
+        break;
+      }
+      case "--install-plugin":
+        options.native.installPlugin = true;
+        break;
+      case "--server":
+        options.native.serverPath = takeValue();
+        break;
       case "--cwd":
         options.defaultCwd = takeValue();
         break;
@@ -74,13 +78,11 @@ function parseArgs(argv: string[]): { options: AgyAdapterOptions; help: boolean 
         break;
       }
       default: {
-        if (arg.startsWith("--")) throw new Error(`Unknown option: ${arg}`);
-        extra.push(arg);
+        throw new Error(`Unknown option: ${arg}`);
       }
     }
   }
 
-  if (extra.length > 0) options.acpArgs = extra;
   return { options, help: false };
 }
 

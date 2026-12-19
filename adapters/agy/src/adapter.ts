@@ -1,3 +1,9 @@
+import { modeSelection } from "./native/mode.js";
+import { families } from "./native/models.js";
+import { serverPath } from "./native/server.js";
+import { NativeRuntime } from "./native/runtime.js";
+import { installAgySidecar } from "./native/plugin.js";
+import type { NativeOptions } from "./native/server.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -152,6 +158,8 @@ export interface AgyAdapterOptions {
   agentId?: string;
   agentTitle?: string;
   agyCommand?: string;
+  native?: NativeOptions;
+  /** Extra arguments for the optional ACP transport. */
   acpArgs?: readonly string[];
   defaultCwd?: string;
   geminiDir?: string;
@@ -162,6 +170,8 @@ export interface AgyAdapterOptions {
   env?: NodeJS.ProcessEnv;
   clientInfo?: { name: string; version: string };
   cliRunner?: AgyCliRunner;
+  /** Defaults to native. A legacy spawner implies ACP unless transport is explicit. */
+  transport?: "native" | "acp";
   spawner?: AgyWorkerSpawner;
   initTimeoutMs?: number;
   catalogCacheTtlMs?: number;
@@ -201,6 +211,7 @@ interface ManagedTurnAccumulator {
   /** True when this turn was triggered by `/compact` (or `compact_context`), so we emit & enrich a compaction notice. */
   isCompactTurn?: boolean;
   compactionNoticeId?: ID;
+  checkpointIds?: Map<ID, ID>;
   compactionTrigger?: "manual" | "auto";
   tokensBeforeCompact?: number;
   lastCompletedCompactionNotice?: { id: ID; seq: number; tokensBefore?: number; trigger?: "manual" | "auto" };
@@ -374,6 +385,10 @@ type LazyBrainSlotSource =
   | { kind: "timeline"; childSessionId: string; ref?: DiscoveredSubagentRef };
 
 interface ManagedSessionState {
+  nativeMode?: AgyPermissionPreset;
+  allowedModes?: AgyPermissionPreset[];
+  mimeTypes?: string[];
+  supportsRevert?: boolean;
   sessionId: ID;
   appDataDir: string;
   agentPersona?: string;
@@ -495,7 +510,7 @@ function pickUniqueTurnItemId(
 }
 
 /**
- * Native AAP v0.1 adapter for Antigravity (`agy acp`): dual app-data-dir workers, annotation-backed
+ * Native AAP v0.1 adapter for Antigravity with per-directory Connect backends, annotation-backed
  * rename, CLI-backed conversation management and a transcript.jsonl hydration fallback.
  */
 export class AgyAgentAdapter implements AapHandler {
@@ -536,7 +551,9 @@ export class AgyAgentAdapter implements AapHandler {
   protected readonly pendingDeltas = new Map<string, PendingDeltaItem>();
   protected flushTimer: NodeJS.Timeout | null = null;
 
+  private readonly acp: boolean;
   protected constructor(protected readonly options: AgyAdapterOptions) {
+    this.acp = options.transport ? options.transport === "acp" : !!options.spawner;
     this.agentId = options.agentId ?? "antigravity";
     this.agentTitle = options.agentTitle ?? "Antigravity";
     this.defaultCwd = tryCanonicalizeCwd(options.defaultCwd ?? process.cwd());
@@ -549,18 +566,22 @@ export class AgyAgentAdapter implements AapHandler {
           ? [DEFAULT_PRIMARY_APP_DATA_DIR]
           : []
         : [DEFAULT_SECONDARY_APP_DATA_DIR]);
-    this.createAppDataDirValue = options.createAppDataDir?.trim() || this.primaryAppDataDir;
+    const supportsDesktop = options.native?.managed || options.native?.desktop || options.native?.serverPath ||
+      options.env?.AGY_LANGUAGE_SERVER || process.env.AGY_LANGUAGE_SERVER || serverPath();
+    this.createAppDataDirValue = options.createAppDataDir?.trim() ||
+      (this.acp || options.primaryAppDataDir || !supportsDesktop ? this.primaryAppDataDir : DEFAULT_SECONDARY_APP_DATA_DIR);
     this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, this.primaryAppDataDir, options.acpArgs);
     // The catalog only changes when the account gains or loses models; fetching it costs a network
     // round trip or a language-server start, so keep it for minutes, not seconds.
     this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 10 * 60_000;
     const digest = createHash("sha256").update(`${this.geminiDir}\u0000${this.agentId}`).digest("hex").slice(0, 16);
-    this.catalogCacheFile = path.join(os.tmpdir(), `aa-agy-model-catalog-${digest}.json`);
+    this.catalogCacheFile = path.join(os.tmpdir(), `aa-agy-${this.acp ? "model" : "native"}-catalog-${digest}.json`);
     this.loadCatalogCache();
     const agyCommand = options.agyCommand ?? process.env.AGY_BIN ?? "agy";
     this.cli = options.cliRunner ?? createProcessAgyCliRunner(agyCommand, { env: options.env });
     this.pool = new AgyWorkerPool({
       agyCommand,
+      native: options.native,
       acpArgs: options.acpArgs,
       primaryAppDataDir: this.primaryAppDataDir,
       geminiDirFlag: options.geminiDir,
@@ -568,7 +589,8 @@ export class AgyAgentAdapter implements AapHandler {
       env: options.env,
       clientInfo: options.clientInfo ?? DEFAULT_AGY_CLIENT_INFO,
       onStderr: options.onStderr,
-      spawner: options.spawner,
+      transport: this.acp ? "acp" : "native",
+      spawner: this.acp ? options.spawner : undefined,
       initTimeoutMs: options.initTimeoutMs,
       onNotification: (worker, method, params) => this.handleWorkerNotification(worker, method, params),
       onRequest: (worker, method, params, ctx) => this.handleReverseRequest(worker, method, params, ctx),
@@ -584,6 +606,14 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected async start(): Promise<void> {
+    if (this.options.native?.installPlugin && !this.acp) {
+      await installAgySidecar({
+        directory: this.options.native.pluginDirectory ?? path.join(this.geminiDir, ".aap"),
+        agyCommand: this.options.agyCommand ?? process.env.AGY_BIN,
+        env: this.options.env,
+        node: this.options.native.node,
+      });
+    }
     const primary = await this.pool.ensureWorker();
     this.init = primary.init;
     const tier = primary.init.agentCapabilities?._meta?.antigravity?.tier;
@@ -592,6 +622,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
     this.fatalError = undefined;
     this.syncAgentDescriptor();
+    if (primary.rpc instanceof NativeRuntime) return;
     // `agy acp initialize` returns without booting its internal language server backend; kick off a
     // lightweight warm-up RPC on the primary worker and any secondary app-data dir present on disk so
     // opening the first conversation does not wait ~2–3s for cold backend boot + OAuth + model fetch.
@@ -748,6 +779,31 @@ export class AgyAgentAdapter implements AapHandler {
     }
   }
 
+  private async checkAuth(signal?: AbortSignal, explicit = false) {
+    if (this.acp || this.desktopBlocked) return;
+    const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
+    if (!(worker.rpc instanceof NativeRuntime)) return;
+    const result = await worker.rpc.auth(signal, explicit).catch(() => undefined);
+    if (result) {
+      this.authenticated = result.authenticated;
+      this.accountLabel = result.label;
+      this.syncAgentDescriptor();
+      return result;
+    }
+  }
+
+  private desktopBlocked = false;
+  private async checkDesktop() {
+    if (this.acp || this.createAppDataDirValue !== "antigravity") return;
+    const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
+    if (!(worker.rpc instanceof NativeRuntime)) return;
+    const blocked = !await worker.rpc.canCreate().catch(() => false);
+    if (this.desktopBlocked !== blocked) {
+      this.desktopBlocked = blocked;
+      this.syncAgentDescriptor();
+    }
+  }
+
   protected syncAgentDescriptor(): void {
     const failed = this.fatalError !== undefined;
     const desc: AgentDescriptor = {
@@ -763,13 +819,13 @@ export class AgyAgentAdapter implements AapHandler {
         methods: mapAgyAuthMethods(this.init.authMethods),
       },
       capabilities: {
-        create_session: cap(true, this.authenticated && !failed, failed ? "agent_error" : this.authenticated ? undefined : "unauthenticated"),
+        create_session: this.desktopBlocked ? cap(true, false, "desktop_unavailable") : cap(true, this.authenticated && !failed, failed ? "agent_error" : this.authenticated ? undefined : "unauthenticated"),
         get_sessions: cap(true, true),
         watch_sessions: cap(true, true),
         inspect_context: cap(true, true),
       },
       ext: {
-        "agy/acp_protocol_version": this.init.protocolVersion,
+        ...(this.acp ? { "agy/acp_protocol_version": this.init.protocolVersion } : { "agy/transport": "connect" }),
         "agy/primary_app_data_dir": this.primaryAppDataDir,
         "agy/create_app_data_dir": this.createAppDataDirValue,
         "agy/app_data_dirs": this.appDataDirs(),
@@ -795,7 +851,9 @@ export class AgyAgentAdapter implements AapHandler {
     } else {
       pending.push(this.refreshCatalogModels(signal));
     }
-    if (fresh(this.catalogAgents?.at)) {
+    if (!this.acp) {
+      this.catalogAgents = { at: Date.now(), agents: [] };
+    } else if (fresh(this.catalogAgents?.at)) {
       // cached
     } else if (this.catalogAgents) {
       refreshInBackground(() => this.refreshCatalogAgents());
@@ -819,6 +877,7 @@ export class AgyAgentAdapter implements AapHandler {
       this.persistCatalogCache();
       return;
     }
+    if (!this.acp) return;
     try {
       const models = await this.cli.listModels(signal);
       this.catalogModels = { at: Date.now(), families: groupAgyModelFamilies(models) };
@@ -840,11 +899,11 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   /** A real session reports the account's full model catalog for free; reuse it for the pre-session pickers. */
-  protected rememberModelCatalog(models: readonly { modelId: string; name: string }[]): void {
+  protected rememberModelCatalog(models: readonly { modelId: string; name: string }[], preferred?: string): void {
     if (models.length === 0) return;
     this.catalogModels = {
       at: Date.now(),
-      families: groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name }))),
+      families: this.acp ? groupAgyModelFamilies(models.map((m) => ({ modelId: m.modelId, displayName: m.name }))) : families(models, preferred),
     };
     this.persistCatalogCache();
   }
@@ -868,7 +927,8 @@ export class AgyAgentAdapter implements AapHandler {
         return Number.isFinite(at) && Date.now() - at <= 7 * 24 * 60 * 60_000 ? at : undefined;
       };
       const modelsAt = fresh(raw.at);
-      if (modelsAt !== undefined && Array.isArray(raw.families) && raw.families.length > 0) {
+      if (modelsAt !== undefined && Array.isArray(raw.families) && raw.families.length > 0 &&
+          (this.acp || raw.families.some(f => typeof f?.defaultModelId === "string"))) {
         this.catalogModels = { at: modelsAt, families: raw.families as AgyModelFamily[] };
       }
       const agentsAt = fresh(raw.agentsAt);
@@ -914,6 +974,14 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   private async runCatalogProbe(): Promise<AgyModelFamily[] | undefined> {
+    if (!this.acp) {
+      const worker = await this.pool.ensureWorker(this.createAppDataDirValue);
+      if (worker.rpc instanceof NativeRuntime) {
+        const catalog = await worker.rpc.catalog().catch(() => undefined);
+        if (catalog?.availableModels?.length) return families(catalog.availableModels, catalog.currentModelId);
+      }
+      return undefined;
+    }
     let worker: AgyWorkerInstance | null = null;
     try {
       worker = await this.pool.ensureWorker(CATALOG_PROBE_APP_DATA_DIR);
@@ -959,17 +1027,35 @@ export class AgyAgentAdapter implements AapHandler {
       throw mapped;
     }
   }
-  protected buildSessionCapabilities(st: { running: boolean }) {
+  protected buildSessionCapabilities(st: { sessionId?: ID; running: boolean; mimeTypes?: string[]; commands?: Command[]; supportsRevert?: boolean; transcriptFallback?: boolean }) {
     const prompt = this.init.agentCapabilities?.promptCapabilities;
-    return buildAgyCapabilities({
+    const result = buildAgyCapabilities({
       running: st.running,
-      supportsImage: Boolean(prompt?.image),
-      supportsAudio: Boolean(prompt?.audio),
+      supportsImage: Boolean(prompt?.image) && (!st.mimeTypes?.length || st.mimeTypes.some(type => type.startsWith("image/"))),
+      supportsAudio: Boolean(prompt?.audio) && (!st.mimeTypes?.length || st.mimeTypes.some(type => type.startsWith("audio/"))),
       supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
     });
+    if (!this.acp && st.supportsRevert && !st.transcriptFallback) {
+      const enoughTurns = st.sessionId && this.engine.hasSession(st.sessionId) && this.engine.getTurns(st.sessionId).length >= 2;
+      result.rewind = st.running ? cap(true, false, "turn_running")
+        : enoughTurns ? cap(true) : cap(true, false, "requires_two_turns");
+    }
+    if (!this.acp && !st.commands?.length) {
+      result.run_command = cap(false);
+    }
+    return result;
+  }
+
+  private liveSelections(st: ManagedSessionState) {
+    const live = mapLiveSelections(st.configOptions, st.legacyModes, this.cachedAgents(), st.agentPersona, this.permissionPreset);
+    if (this.acp) return live;
+    const choices = live.filter(item => item.id === "model" || item.id === "thought_level");
+    if (st.nativeMode && st.allowedModes?.length) choices.push(modeSelection(st.nativeMode, st.allowedModes));
+    return choices;
   }
 
   protected buildSessionActions(st: ManagedSessionState) {
+    if (!this.acp) return [{ id: "archive", kind: "button" as const, label: "Archive", disabled: st.running }];
     return buildAgySessionActions({
       running: st.running,
       isPrimaryCliDir: st.appDataDir === DEFAULT_PRIMARY_APP_DATA_DIR,
@@ -996,14 +1082,8 @@ export class AgyAgentAdapter implements AapHandler {
       created_at: st.createdAt,
       updated_at: updatedAt,
       capabilities: this.buildSessionCapabilities(st),
-      selections: mapLiveSelections(
-        st.configOptions,
-        st.legacyModes,
-        this.cachedAgents(),
-        st.agentPersona,
-        this.permissionPreset,
-      ),
-      commands: st.commands.length > 0 ? st.commands : [...DEFAULT_AGY_COMMANDS],
+      selections: this.liveSelections(st),
+      commands: st.commands.length > 0 ? st.commands : (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
       actions: this.buildSessionActions(st),
       ext: {
         "agy/app_data_dir": st.appDataDir,
@@ -1069,7 +1149,7 @@ export class AgyAgentAdapter implements AapHandler {
       activePrompts: new Set(),
       configOptions: [],
       legacyModes: null,
-      commands: [...DEFAULT_AGY_COMMANDS],
+      commands: (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
       activeTurn: null,
       subagentTurns: new Map(),
       lazyBrainSlots: new Map(),
@@ -1114,14 +1194,8 @@ export class AgyAgentAdapter implements AapHandler {
         status: status ?? cur.status,
         updated_at: nextUpdatedAt,
         capabilities: this.buildSessionCapabilities(st),
-        selections: mapLiveSelections(
-          st.configOptions,
-          st.legacyModes,
-          this.cachedAgents(),
-          st.agentPersona,
-          this.permissionPreset,
-        ),
-        commands: st.commands.length > 0 ? st.commands : cur.commands,
+        selections: this.liveSelections(st),
+        commands: st.commands.length > 0 || !this.acp ? st.commands : cur.commands,
         actions: this.buildSessionActions(st),
         ext: {
           ...(cur.ext ?? {}),
@@ -1229,6 +1303,8 @@ export class AgyAgentAdapter implements AapHandler {
               const id = entry.sessionId;
               if (!id) continue;
               seen.add(id);
+              if (entry.archived === true) this.archivedIds.add(id);
+              if (entry.archived === false) this.archivedIds.delete(id);
               if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
               const summary = index.summaries.get(id);
               // The server lists the same placeholders the summary rows hold; drop them here too.
@@ -1243,15 +1319,16 @@ export class AgyAgentAdapter implements AapHandler {
                 continue;
               }
               const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
-              const title = this.listTitleFor(id, summary?.title?.trim() || serverTitle, summary?.preview);
+              const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title?.trim() || serverTitle, summary?.preview);
               const updatedAt = entry.updatedAt ?? summary?.updatedAt;
               const diskDir = findConversationFileAppDataDir(this.geminiDir, id, [listDir, ...this.appDataDirs()]);
-              this.ensureManagedSession(id, {
+              const session = this.ensureManagedSession(id, {
                 appDataDir: summary?.appDataDir ?? diskDir ?? listDir,
                 ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
                 ...(title ? { title } : {}),
                 ...(updatedAt ? { updatedAt } : {}),
               });
+              this.syncNativeMode(session, entry.nativeMode);
               this.listedIds.add(id);
             }
             if (!res?.nextCursor) break;
@@ -1277,6 +1354,12 @@ export class AgyAgentAdapter implements AapHandler {
       if (st?.running) continue;
       this.removeManagedSession(id);
     }
+  }
+
+  private syncNativeMode(st: ManagedSessionState, mode?: AgyPermissionPreset) {
+    if (this.acp || !mode || st.nativeMode === mode) return;
+    st.nativeMode = mode;
+    if (st.allowedModes?.length) this.persistSessionHeader(st);
   }
 
   protected removeManagedSession(sessionId: ID): void {
@@ -1612,7 +1695,7 @@ export class AgyAgentAdapter implements AapHandler {
         if (!part) break;
         const nativeId = nativeMessageId(raw);
         const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertMessageChunk(st, acc, slotId, nativeId, part);
+        this.upsertMessageChunk(st, acc, slotId, nativeId, part, raw.replace === true);
         break;
       }
       case "agent_thought_chunk": {
@@ -1620,7 +1703,7 @@ export class AgyAgentAdapter implements AapHandler {
         if (!content || content.type !== "text") break;
         const nativeId = nativeMessageId(raw);
         const acc = this.ensureTurnAccumulator(st, slotId);
-        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text);
+        this.upsertThinkingChunk(st, acc, slotId, nativeId, content.text, raw.replace === true);
         break;
       }
       case "tool_call":
@@ -1668,7 +1751,7 @@ export class AgyAgentAdapter implements AapHandler {
         const commands = Array.isArray(raw.availableCommands)
           ? (raw.availableCommands as AgyAvailableCommand[])
           : [];
-        st.commands = mapAgyCommands(commands);
+        st.commands = !commands.length && !this.acp ? [] : mapAgyCommands(commands);
         this.persistSessionHeader(st);
         break;
       }
@@ -1676,6 +1759,8 @@ export class AgyAgentAdapter implements AapHandler {
         const prevUsed = this.engine.getSession(st.sessionId).usage?.context_used_tokens;
         const nextUsed = typeof raw.used === "number" ? Math.max(0, Math.trunc(raw.used)) : undefined;
         this.applyUsageToSession(st.sessionId, {
+          ...(typeof raw.input === "number" ? { input_tokens: raw.input } : {}),
+          ...(typeof raw.output === "number" ? { output_tokens: raw.output } : {}),
           ...(nextUsed !== undefined ? { context_used_tokens: nextUsed } : {}),
           ...(typeof raw.size === "number" && raw.size > 0
             ? { context_limit_tokens: Math.trunc(raw.size) }
@@ -1725,11 +1810,16 @@ export class AgyAgentAdapter implements AapHandler {
         const summary = extractAgyCompactionSummary(raw.summary ?? raw.detail ?? raw.content);
 
         // Reuse an active in-progress notice when updating it, but allocate a fresh id if the previous one settled.
-        let noticeId = acc.compactionNoticeId;
+        const checkpoint = nativeMessageId(raw);
+        let noticeId = checkpoint ? acc.checkpointIds?.get(checkpoint) : acc.compactionNoticeId;
+        if (checkpoint && !noticeId && !acc.checkpointIds?.size) {
+          noticeId = acc.isCompactTurn ? `cmp_${acc.turnId}` : acc.compactionNoticeId;
+        }
         if (!noticeId) {
           const existingBase = this.engine.getItem(st.sessionId, acc.turnId, `cmp_${acc.turnId}`, slotId);
           noticeId = existingBase ? `cmp_${acc.turnId}_${this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId)}` : `cmp_${acc.turnId}`;
         }
+        if (checkpoint) (acc.checkpointIds ??= new Map()).set(checkpoint, noticeId);
         const existing = this.engine.getItem(st.sessionId, acc.turnId, noticeId, slotId);
         const seq = existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId);
         const title = compactionTitleForStatus(status, raw.title);
@@ -1790,26 +1880,33 @@ export class AgyAgentAdapter implements AapHandler {
     const part = agyBlockToAapPart(block);
     if (!part) return;
     const nativeId = nativeMessageId(raw);
+    const client = isRecord(raw) && typeof raw.clientMessageId === "string" ? raw.clientMessageId : undefined;
+    if (slotId && st.subagentTurns.get(slotId)?.pendingLiveUserEchoItemIds.shift()) return;
     if (!slotId) {
-      if (this.swallowLiveEcho(st, nativeId)) return;
+      if (this.swallowLiveEcho(st, nativeId, client)) return;
       const current = st.activeTurn;
       if (current) this.splitTurnIfNeeded(st, current, nativeId);
     }
     const acc = this.ensureTurnAccumulator(st, slotId);
-    this.upsertUserChunk(st, acc, slotId, nativeId, part);
+    this.upsertUserChunk(st, acc, slotId, nativeId, part, client);
   }
 
   /** Live sends already laid down the user bubble; drop the echoed `user_message_chunk`. */
-  protected swallowLiveEcho(st: ManagedSessionState, nativeId: string | undefined): boolean {
+  protected swallowLiveEcho(st: ManagedSessionState, nativeId: string | undefined, client?: string): boolean {
     const acc = st.activeTurn;
     if (!acc || st.replaying) return false;
     if (nativeId && acc.echoedUserMessageIds.has(nativeId)) return true;
     if (acc.pendingLiveUserEchoItemIds.length === 0) return false;
-    const echoId = acc.pendingLiveUserEchoItemIds[0]!;
+    const index = client ? acc.pendingLiveUserEchoItemIds.findIndex(id => {
+      const item = this.getTurnItem(st.sessionId, acc.turnId, id);
+      return item?.type === "user" && item.client_msg_id === client;
+    }) : 0;
+    if (index < 0) return false;
+    const echoId = acc.pendingLiveUserEchoItemIds[index]!;
     const item = this.getTurnItem(st.sessionId, acc.turnId, echoId);
     if (!item || item.type !== "user") return false;
     if (nativeId) {
-      acc.pendingLiveUserEchoItemIds.shift();
+      acc.pendingLiveUserEchoItemIds.splice(index, 1);
       acc.echoedUserMessageIds.add(nativeId);
       if (!item.stable_id) {
         this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, echoId));
@@ -1852,6 +1949,7 @@ export class AgyAgentAdapter implements AapHandler {
     slotId: ID | undefined,
     nativeId: string | undefined,
     part: ContentPart,
+    client?: string,
   ): void {
     const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
     const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
@@ -1882,6 +1980,7 @@ export class AgyAgentAdapter implements AapHandler {
       ...(nativeId ? { stable_id: nativeId } : {}),
       seq,
       type: "user" as const,
+      ...(client ? { client_msg_id: client } : {}),
       parts: [part],
     };
     acc.itemCount += 1;
@@ -1898,6 +1997,7 @@ export class AgyAgentAdapter implements AapHandler {
     slotId: ID | undefined,
     nativeId: string | undefined,
     part: ContentPart,
+    replace = false,
   ): void {
     let itemId = nativeId ? acc.activeMessageByNativeId.get(nativeId) : acc.activeMessageItemId;
     const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
@@ -1908,7 +2008,7 @@ export class AgyAgentAdapter implements AapHandler {
         {
           ...existing,
           ...(nativeId ? { stable_id: nativeId } : {}),
-          parts: this.mergeParts(existing.parts, part),
+          parts: replace ? [part] : this.mergeParts(existing.parts, part),
         },
         { slotId, ...(st.replaying ? { silent: true } : {}) },
       );
@@ -1945,6 +2045,7 @@ export class AgyAgentAdapter implements AapHandler {
     slotId: ID | undefined,
     nativeId: string | undefined,
     text: string,
+    replace = false,
   ): void {
     let itemId = nativeId ? acc.activeThoughtByNativeId.get(nativeId) : acc.activeThoughtItemId;
     const existing = itemId ? this.getTurnItem(st.sessionId, acc.turnId, itemId, slotId) : undefined;
@@ -1955,7 +2056,7 @@ export class AgyAgentAdapter implements AapHandler {
         {
           ...existing,
           ...(nativeId ? { stable_id: nativeId } : {}),
-          text: existing.text + text,
+          text: replace ? text : existing.text + text,
         },
         { slotId, ...(st.replaying ? { silent: true } : {}) },
       );
@@ -2080,6 +2181,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (!subId || subId === st.sessionId) return;
 
     this.subagentParentMap.set(subId, st.sessionId);
+    this.childIds.add(subId);
     const stateObj = isRecord(raw.state) ? raw.state : undefined;
     const stateStatus = stateObj && typeof stateObj.status === "string" ? stateObj.status : undefined;
     const explicitStatus = typeof raw.status === "string" ? raw.status : undefined;
@@ -2101,11 +2203,12 @@ export class AgyAgentAdapter implements AapHandler {
 
     const slotId = this.slotIdForChild(subId);
     const existing = this.engine.getSnapshot(st.sessionId, 0).slots.find((s) => s.id === slotId);
+    if (raw.controllable) st.hydratedBrainSlots.add(slotId);
     const title =
       typeof raw.title === "string" && raw.title.trim()
         ? raw.title.trim()
         : existing?.title ?? `Subagent ${subId.slice(0, 8)}`;
-    const parentTurnId = st.activeTurn?.turnId ?? existing?.parent_turn_id;
+    const parentTurnId = existing?.parent_turn_id ?? st.activeTurn?.turnId;
     const parentItemId = typeof raw.toolCallId === "string" ? raw.toolCallId : existing?.parent_item_id;
 
     this.engine.upsertTimelineSlot(st.sessionId, {
@@ -2117,9 +2220,11 @@ export class AgyAgentAdapter implements AapHandler {
       ...(summary ? { summary } : {}),
       ...(parentTurnId ? { parent_turn_id: parentTurnId } : {}),
       ...(parentItemId ? { parent_item_id: parentItemId } : {}),
+      ...(raw.controllable ? { capabilities: { send: cap(true, status !== "running"), interrupt: cap(true, status === "running") } } : {}),
       updated_at: new Date().toISOString(),
     });
-    this.ensureSlotRef(st, slotId, title, "subagent");
+    if (parentTurnId) this.ensureSlotRefOnTurn(st, parentTurnId, slotId, title, "subagent");
+    else this.ensureSlotRef(st, slotId, title, "subagent");
 
     if (status !== "running") {
       this.flushPendingDeltas(st.sessionId, slotId);
@@ -2310,11 +2415,25 @@ export class AgyAgentAdapter implements AapHandler {
 
     try {
       const loaded = await this.loadNative(st);
-      this.finalizeReplayTurn(st, preservedUpdatedAt);
+      if ((loaded as { active?: boolean }).active) {
+        st.running = true;
+        const current = st.activeTurn as ManagedTurnAccumulator | null;
+        const turn = current && this.engine.getTurn(st.sessionId, current.turnId);
+        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, status: "running" });
+      }
+      else {
+        this.finalizeReplayTurn(st, preservedUpdatedAt);
+        if ((loaded as { stopReason?: string }).stopReason === "cancelled") {
+          const last = this.engine.getTurns(st.sessionId).at(-1);
+          if (last) this.engine.upsertTurn(st.sessionId, { ...last, status: "interrupted" }, { silent: true, preserveUpdatedAt: true });
+        }
+      }
       this.applySetup(st, loaded);
       const transcriptMeta = await this.readTranscriptMetadataFallback(st).catch(() => null);
-      this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
-      await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
+      if (this.acp) {
+        this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
+        await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
+      }
       this.engine.updateSession(sessionId, (cur) => ({
         ...cur,
         updated_at: cur.updated_at > preservedUpdatedAt ? cur.updated_at : preservedUpdatedAt,
@@ -2437,6 +2556,10 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected applySetup(st: ManagedSessionState, res: AgySessionSetupResult): void {
+    st.supportsRevert = res.supportsRevert;
+    st.mimeTypes = res.mimeTypes;
+    if (res.nativeMode) st.nativeMode = res.nativeMode;
+    st.allowedModes = res.allowedModes;
     if (typeof res.cwd === "string" && res.cwd.trim()) st.cwd = tryCanonicalizeCwd(res.cwd);
 
     const annotation = readAnnotationSync(this.geminiDir, st.appDataDir, st.sessionId);
@@ -2449,12 +2572,12 @@ export class AgyAgentAdapter implements AapHandler {
     if (res.modes) st.legacyModes = res.modes;
     if (res.availableCommands && res.availableCommands.length > 0) {
       st.commands = mapAgyCommands(res.availableCommands);
-    }
+    } else if (!this.acp) st.commands = [];
 
     // Older builds expose `models` without `configOptions`; synthesize the model picker.
     const hasModelOption = st.configOptions.some((opt) => (opt.configId ?? opt.id) === "model");
     const models = res.models?.availableModels ?? [];
-    this.rememberModelCatalog(models);
+    this.rememberModelCatalog(models, res.models?.defaultModelId ?? res.models?.currentModelId);
     if (!hasModelOption && models.length > 0) {
       st.configOptions = [
         {
@@ -2686,17 +2809,27 @@ export class AgyAgentAdapter implements AapHandler {
   // ── AapHandler: agents ───────────────────────────────────────────────────────────────────────
 
   async getAgents(_params: Record<string, never>, _ctx: CallOptions): Promise<{ agents: AgentDescriptor[] }> {
+    await this.checkDesktop();
+    await this.checkAuth(_ctx.signal);
     return { agents: this.engine.getAgents() };
   }
 
-  watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
-    return this.engine.watchAgents(ctx.signal);
+  async *watchAgents(_params: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
+    await this.checkDesktop();
+    await this.checkAuth(ctx.signal);
+    yield* this.engine.watchAgents(ctx.signal);
   }
 
   async authenticate(
     params: { agent?: string; method_id: string; input?: Record<string, string> },
     ctx: CallOptions,
   ): Promise<AuthenticateResult> {
+    if (!this.acp) {
+      await this.checkDesktop();
+      const auth = await this.checkAuth(ctx.signal, true);
+      if (auth?.authenticated) return { status: "authenticated", ...(auth.label ? { account_label: auth.label } : {}) };
+      return { status: "pending_external", instructions: "Sign in with Antigravity Desktop or run agy login for CLI sessions." };
+    }
     const methodId = params.method_id.trim();
     if (!methodId) throw new AapError("invalid_argument", "method_id is required");
     const methods = this.init.authMethods ?? [];
@@ -2708,7 +2841,7 @@ export class AgyAgentAdapter implements AapHandler {
 
     if (methodId === "logout") {
       if (this.init.agentCapabilities?.auth?.logout == null) {
-        throw new AapError("unsupported_capability", "This Antigravity build does not support sign-out over ACP");
+        throw new AapError("unsupported_capability", "This Antigravity build does not support sign-out");
       }
       await this.rpcRequest(worker, "auth/logout", {}, ctx.signal);
       this.authenticated = false;
@@ -2717,7 +2850,7 @@ export class AgyAgentAdapter implements AapHandler {
     }
 
     if (method!.type === "terminal" || methodId === "terminal-login") {
-      const hint = method!.args?.length ? `agy acp ${method!.args.join(" ")}` : "agy acp --login";
+      const hint = "agy login";
       return { status: "pending_external", instructions: `Run \`${hint}\` in a terminal, then retry.` };
     }
 
@@ -2733,7 +2866,7 @@ export class AgyAgentAdapter implements AapHandler {
       result = await worker.rpc.request<unknown>("authenticate", payload, ctx.signal);
     } catch (err) {
       if (isUnsupportedMethod(err)) {
-        throw new AapError("unsupported_capability", `Antigravity does not accept auth method ${methodId} over ACP`, {
+        throw new AapError("unsupported_capability", `Antigravity does not accept auth method ${methodId}`, {
           cause: err,
         });
       }
@@ -2772,15 +2905,27 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   async inspectContext(params: InspectContextRequest, ctx: CallOptions): Promise<InspectContextResponse> {
+    await this.checkDesktop();
+    const capabilities = this.buildSessionCapabilities({ running: false });
+    if (this.desktopBlocked) capabilities.send = cap(true, false, "desktop_unavailable");
     const catalog = await this.loadCatalog(ctx.signal);
     const cwd = tryCanonicalizeCwd(params.cwd ?? this.defaultCwd);
     const defaultPreset = this.currentPermissionPreset(true);
+    const draft = params.draft_selections ?? {};
+    const selections = buildPreSessionSelections(catalog.families, catalog.agents, draft, defaultPreset)
+      .filter(item => this.acp || item.id === "model" || item.id === "thought_level");
+    if (!this.acp) {
+      const { rpc } = await this.pool.ensureWorker(this.createAppDataDirValue);
+      const allowed = rpc instanceof NativeRuntime ? await rpc.permissionOptions(ctx.signal) : [];
+      if (allowed.length) selections.push(modeSelection(
+        isAgyPermissionPreset(draft.mode) && allowed.includes(draft.mode) ? draft.mode : "default", allowed));
+    }
     return {
       agent: this.agentRef(),
       cwd,
-      capabilities: this.buildSessionCapabilities({ running: false }),
-      selections: buildPreSessionSelections(catalog.families, catalog.agents, params.draft_selections ?? {}, defaultPreset),
-      commands: [...DEFAULT_AGY_COMMANDS],
+      capabilities,
+      selections,
+      commands: (this.acp ? [...DEFAULT_AGY_COMMANDS] : []),
     };
   }
 
@@ -2826,6 +2971,8 @@ export class AgyAgentAdapter implements AapHandler {
     await this.refreshSessionIndex(ctx.signal).catch((err: unknown) => {
       if (err instanceof AapError && err.code === "cancelled") throw err;
     });
+    const rpc = !this.acp ? (await this.pool.ensureWorker(DEFAULT_SECONDARY_APP_DATA_DIR)).rpc : undefined;
+    const stopSummaries = rpc instanceof NativeRuntime ? rpc.watchSummaries() : undefined;
     const stop = this.startStoreWatcher();
     try {
       yield* this.engine.watchSessions(
@@ -2836,6 +2983,7 @@ export class AgyAgentAdapter implements AapHandler {
         ctx.signal,
       );
     } finally {
+      stopSummaries?.();
       stop();
     }
   }
@@ -2862,11 +3010,14 @@ export class AgyAgentAdapter implements AapHandler {
     const selections = params.selections ?? {};
     const agentPersona =
       typeof selections.agent === "string" && selections.agent.trim() ? selections.agent.trim() : undefined;
+    if (!this.acp && agentPersona) {
+      throw new AapError("unsupported_capability", "Configure agents in the Antigravity host");
+    }
     const appDataDir = this.createAppDataDirValue;
 
     this.currentPermissionPreset(true);
     let requestedModePreset: AgyPermissionPreset | undefined;
-    if (selections.mode !== undefined) {
+    if (selections.mode !== undefined && this.acp) {
       if (!isAgyPermissionPreset(selections.mode)) {
         throw new AapError(
           "invalid_argument",
@@ -2881,11 +3032,11 @@ export class AgyAgentAdapter implements AapHandler {
     const setup = await this.rpcRequest<AgySessionSetupResult>(
       worker,
       "session/new",
-      { cwd, mcpServers: [] },
+      { cwd, mcpServers: [], ...(!this.acp ? { selections } : {}) },
       ctx.signal,
     );
     const sessionId = typeof setup?.sessionId === "string" && setup.sessionId.trim() ? setup.sessionId.trim() : undefined;
-    if (!sessionId) throw new AapError("internal", "agy acp session/new returned no sessionId");
+    if (!sessionId) throw new AapError("internal", "Antigravity session/new returned no sessionId");
     worker.openSessions.add(sessionId);
 
     this.deletedIds.delete(sessionId);
@@ -2896,29 +3047,40 @@ export class AgyAgentAdapter implements AapHandler {
       ...(agentPersona ? { agentPersona } : {}),
       hydrated: true,
     });
-    if (setup.configOptions && setup.configOptions.length > 0) st.configOptions = [...setup.configOptions];
-    if (setup.modes) st.legacyModes = setup.modes;
-    this.rememberModelCatalog(setup.models?.availableModels ?? []);
-    if (setup.availableCommands && setup.availableCommands.length > 0) {
-      st.commands = mapAgyCommands(setup.availableCommands);
-    }
+    this.applySetup(st, setup);
     this.listedIds.add(sessionId);
 
-    if (requestedModePreset !== undefined || this.permissionPreset !== "default") {
+    if (this.acp && (requestedModePreset !== undefined || this.permissionPreset !== "default")) {
       await this.syncAcpMode(st, worker, this.permissionPreset, ctx.signal);
     }
 
     const selectionValues: Record<string, SelectionValue> = {};
     for (const [id, value] of Object.entries(selections)) {
-      if (id === "agent" || id === "mode") continue;
+      if (id === "agent" || (id === "mode" && (this.acp || value === "default"))) continue;
+      // The native backend already started on the validated concrete variant.
+      if (!this.acp && (id === "model" || id === "thought_level")) continue;
       selectionValues[id] = value;
     }
-    if (Object.keys(selectionValues).length > 0) {
-      await this.applySelectionMap(st, selectionValues, ctx.signal);
-    }
-
-    if (params.title?.trim()) {
-      await writeAnnotationPatch(this.geminiDir, appDataDir, sessionId, { title: params.title.trim() });
+    try {
+      if (Object.keys(selectionValues).length > 0) await this.applySelectionMap(st, selectionValues, ctx.signal);
+      if (params.title?.trim()) {
+        if (worker.rpc instanceof NativeRuntime) await worker.rpc.annotate(sessionId, { title: params.title.trim() });
+        else await writeAnnotationPatch(this.geminiDir, appDataDir, sessionId, { title: params.title.trim() });
+      }
+    } catch (error) {
+      if (worker.rpc instanceof NativeRuntime) {
+        // Never remove a conversation another client has already used. An
+        // aborted creation request must not cancel the cleanup itself.
+        try {
+          await worker.rpc.remove(sessionId, AbortSignal.timeout(5000), true);
+          this.deletedIds.add(sessionId);
+        } catch (cleanup) {
+          this.options.onStderr?.("Could not remove empty Antigravity conversation: " + String(cleanup));
+        }
+        worker.openSessions.delete(sessionId);
+        this.removeManagedSession(sessionId);
+      }
+      throw error;
     }
     this.persistSessionHeader(st);
 
@@ -2957,7 +3119,9 @@ export class AgyAgentAdapter implements AapHandler {
     const title = params.title.trim();
     if (!title) throw new AapError("invalid_argument", "title must not be empty");
     const st = await this.stateFromIndex(params.session_id);
-    await writeAnnotationPatch(this.geminiDir, st.appDataDir, st.sessionId, { title });
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (worker.rpc instanceof NativeRuntime) await worker.rpc.annotate(st.sessionId, { title });
+    else await writeAnnotationPatch(this.geminiDir, st.appDataDir, st.sessionId, { title });
     st.title = title;
     this.persistSessionHeader(st, new Date().toISOString());
     return { session: this.engine.getSession(st.sessionId) };
@@ -2969,11 +3133,13 @@ export class AgyAgentAdapter implements AapHandler {
 
     const index = this.readIndex();
     const childIds = [...(index.childrenByParent.get(st.sessionId) ?? [])];
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (worker.rpc instanceof NativeRuntime) await worker.rpc.remove(st.sessionId, ctx.signal);
     for (const id of [st.sessionId, ...childIds]) {
       await this.pool.closeSessionOnAllWorkers(id).catch(() => undefined);
     }
 
-    try {
+    if (!(worker.rpc instanceof NativeRuntime)) try {
       await this.cli.cleanConversation(st.sessionId, ctx.signal);
     } catch (err) {
       if (err instanceof AapError && err.code === "not_found") {
@@ -2997,7 +3163,7 @@ export class AgyAgentAdapter implements AapHandler {
     params: { session_id: ID; upto_turn_id?: ID; title?: string },
     ctx: CallOptions,
   ): Promise<{ session: Session }> {
-    if (params.upto_turn_id) {
+    if (params.upto_turn_id && this.acp) {
       throw new AapError(
         "unsupported_capability",
         "Antigravity can only fork a conversation at the latest turn, not at an arbitrary turn",
@@ -3009,15 +3175,18 @@ export class AgyAgentAdapter implements AapHandler {
     const res = await this.rpcRequest<{ sessionId?: string }>(
       worker,
       "session/fork",
-      { sessionId: st.sessionId, cwd: st.cwd },
+      { sessionId: st.sessionId, cwd: st.cwd, ...(params.upto_turn_id ? {
+        target: { id: params.upto_turn_id, turns: this.engine.getTurns(st.sessionId) },
+      } : {}) },
       ctx.signal,
     );
     const newId = typeof res?.sessionId === "string" ? res.sessionId.trim() : "";
-    if (!newId) throw new AapError("internal", "agy acp session/fork returned no sessionId");
+    if (!newId) throw new AapError("internal", "Antigravity session/fork returned no sessionId");
     worker.openSessions.add(newId);
 
     const title = params.title?.trim() || `${st.title} (fork)`;
-    await writeAnnotationPatch(this.geminiDir, st.appDataDir, newId, { title });
+    if (worker.rpc instanceof NativeRuntime) await worker.rpc.annotate(newId, { title });
+    else await writeAnnotationPatch(this.geminiDir, st.appDataDir, newId, { title });
     this.deletedIds.delete(newId);
     this.ensureManagedSession(newId, {
       appDataDir: st.appDataDir,
@@ -3034,13 +3203,44 @@ export class AgyAgentAdapter implements AapHandler {
     _params: { session_id: ID; after_turn_id: ID | null; mode?: "conversation" | "files" | "both" },
     _ctx: CallOptions,
   ): Promise<{ epoch: string }> {
-    throw new AapError("unsupported_capability", "Antigravity does not expose conversation rewind over ACP");
+    if (this.acp || !_params.after_turn_id || _params.mode === "files") {
+      throw new AapError("unsupported_capability", "Antigravity requires a retained turn and cannot rewind only files");
+    }
+    const st = await this.ensureHydrated(_params.session_id, _ctx.signal);
+    if (st.running || this.engine.getQueued(st.sessionId).length) throw new AapError("busy", "Finish pending tasks first");
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (!(worker.rpc instanceof NativeRuntime)) throw new AapError("unsupported_capability", "Native rewind unavailable");
+    await worker.rpc.rewind(st.sessionId, this.engine.getTurns(st.sessionId), _params.after_turn_id, _params.mode === "both", _ctx.signal);
+    st.hydrated = false;
+    st.lastContextUsedTokens = undefined;
+    st.hydratedBrainSlots.clear();
+    st.lazyBrainSlots.clear();
+    this.engine.updateSession(st.sessionId, session => ({ ...session, usage: undefined }));
+    for (const slot of this.engine.getSlots(st.sessionId)) this.engine.deleteSlot(st.sessionId, slot.id);
+    await this.ensureHydrated(st.sessionId, _ctx.signal);
+    return { epoch: this.engine.getSnapshot(st.sessionId).epoch };
   }
 
   async runSessionAction(
     params: { session_id: ID; action_id: string; input?: string },
     ctx: CallOptions,
   ): Promise<RunSessionActionResponse> {
+    if (!this.acp && (params.action_id === "archive" || params.action_id === "unarchive")) {
+      const st = await this.stateFromIndex(params.session_id);
+      if (st.running) throw new AapError("busy", "Wait for the running turn to finish");
+      const { rpc } = await this.pool.ensureWorker(st.appDataDir);
+      if (!(rpc instanceof NativeRuntime)) throw new AapError("busy", "Reconnect to Antigravity");
+      const archived = params.action_id === "archive";
+      await rpc.annotate(st.sessionId, { archived });
+      if (archived) {
+        this.archivedIds.add(st.sessionId);
+        if (this.engine.hasSession(st.sessionId)) this.removeManagedSession(st.sessionId);
+        return { deleted: true, notice: "Conversation archived" };
+      }
+      this.archivedIds.delete(st.sessionId);
+      await this.refreshSessionIndex(ctx.signal);
+      return { notice: "Conversation restored" };
+    }
     if (params.action_id === "reload") {
       const st = await this.stateFromIndex(params.session_id);
       const assertIdle = () => {
@@ -3169,13 +3369,7 @@ export class AgyAgentAdapter implements AapHandler {
         throw new AapError("invalid_argument", "Agent persona can only be chosen when creating a session");
       }
       // Re-derive valid selections on each step because changing `model` refreshes model-dependent `thought_level` options.
-      const live = mapLiveSelections(
-        st.configOptions,
-        st.legacyModes,
-        this.cachedAgents(),
-        st.agentPersona,
-        this.permissionPreset,
-      );
+      const live = this.liveSelections(st);
       const known = new Map(live.map((selection) => [selection.id, selection]));
       if (!known.has(id)) {
         throw new AapError(
@@ -3190,6 +3384,7 @@ export class AgyAgentAdapter implements AapHandler {
       const optionValues = selection.options?.map((option) => option.value) ?? [];
       if (
         selection.kind === "single" &&
+        (this.acp || id !== "model") &&
         optionValues.length > 0 &&
         (typeof value !== "string" || !optionValues.includes(value))
       ) {
@@ -3199,7 +3394,15 @@ export class AgyAgentAdapter implements AapHandler {
         );
       }
       if (id === "mode" && isAgyPermissionPreset(value)) {
-        await this.applyPermissionPreset(value, st, signal);
+        if (this.acp) await this.applyPermissionPreset(value, st, signal);
+        else {
+          if (st.running) throw new AapError("busy", "Wait until the conversation is idle");
+          const { rpc } = await this.pool.ensureWorker(st.appDataDir);
+          if (!(rpc instanceof NativeRuntime)) throw new AapError("unsupported_capability", "Native permission control unavailable");
+          st.allowedModes = await rpc.setMode(st.sessionId, value, signal);
+          st.nativeMode = value;
+          this.persistSessionHeader(st);
+        }
         continue;
       }
       const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
@@ -3223,6 +3426,7 @@ export class AgyAgentAdapter implements AapHandler {
     st: ManagedSessionState | null,
     signal: AbortSignal | undefined,
   ): Promise<void> {
+    if (!this.acp) throw new AapError("unsupported_capability", "Use the Antigravity host permissions");
     await writeAgySettingsPreset(this.geminiDir, this.primaryAppDataDir, preset);
     for (const dir of this.appDataDirs()) {
       if (dir === this.primaryAppDataDir) continue;
@@ -3267,6 +3471,7 @@ export class AgyAgentAdapter implements AapHandler {
     preset: AgyPermissionPreset,
     signal: AbortSignal | undefined,
   ): Promise<void> {
+    if (worker.rpc instanceof NativeRuntime) return;
     const targetMode = acpModeForPreset(preset);
     try {
       await this.setConfigOption(worker, st, "mode", targetMode, signal);
@@ -3371,7 +3576,7 @@ export class AgyAgentAdapter implements AapHandler {
     value: string | boolean,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const res = await worker.rpc.request<{ configOptions?: AgySessionConfigOption[] } | null>(
+    const res = await worker.rpc.request<{ configOptions?: AgySessionConfigOption[]; mimeTypes?: string[] } | null>(
       "session/set_config_option",
       typeof value === "boolean"
         ? { sessionId: st.sessionId, configId: id, type: "boolean", value }
@@ -3380,6 +3585,7 @@ export class AgyAgentAdapter implements AapHandler {
     );
     if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
       st.configOptions = res.configOptions;
+      if (!this.acp) st.mimeTypes = res.mimeTypes;
       return;
     }
     st.configOptions = st.configOptions.map((opt) =>
@@ -3411,6 +3617,13 @@ export class AgyAgentAdapter implements AapHandler {
     ctx: CallOptions,
   ): Promise<Snapshot> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    if (!this.acp && !st.running && !st.transcriptFallback) {
+      const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      if (worker.rpc instanceof NativeRuntime) {
+        // Preserve access to the last confirmed read if the desktop is temporarily unavailable.
+        await worker.rpc.refresh(st.sessionId, ctx.signal).catch(() => ctx.signal?.throwIfAborted());
+      }
+    }
     this.flushPendingDeltas(st.sessionId);
     return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
@@ -3439,6 +3652,8 @@ export class AgyAgentAdapter implements AapHandler {
   ): AsyncIterable<WatchEvent> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     this.flushPendingDeltas(st.sessionId);
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    const stop = worker.rpc instanceof NativeRuntime ? worker.rpc.observe(st.sessionId) : undefined;
     this.startSlotWatcher(st);
     try {
       yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
@@ -3446,6 +3661,7 @@ export class AgyAgentAdapter implements AapHandler {
         ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
       });
     } finally {
+      stop?.();
       this.stopSlotWatcher(st);
     }
   }
@@ -3481,8 +3697,33 @@ export class AgyAgentAdapter implements AapHandler {
     },
     signal: AbortSignal | undefined,
   ): Promise<SendResult> {
+    if (st.mimeTypes?.length) {
+      for (const part of params.parts) {
+        if (part.type === "attachment" && part.media_type && /^(?:audio\/|image\/|video\/|application\/pdf$)/.test(part.media_type) &&
+            !st.mimeTypes.includes(part.media_type)) {
+          throw new AapError("unsupported_capability", "The selected model does not support " + part.media_type);
+        }
+      }
+    }
     if (params.slot_id) {
-      throw new AapError("unsupported_capability", "Antigravity subagent slots do not accept input");
+      const child = params.slot_id.slice("subagent:".length);
+      if (this.acp || this.subagentParentMap.get(child) !== st.sessionId || this.slotIdForChild(child) !== params.slot_id ||
+          params.command || (params.delivery && params.delivery !== "auto")) {
+        throw new AapError("unsupported_capability", "This subagent does not accept this input");
+      }
+      const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      if (!(worker.rpc instanceof NativeRuntime)) throw new AapError("unsupported_capability", "Native subagent unavailable");
+      const blocks = await aapPartsToAgyPrompt(params.parts, undefined, this.promptEncodingOptions());
+      await worker.rpc.child(st.sessionId, child, blocks, signal);
+      const acc = this.ensureTurnAccumulator(st, params.slot_id);
+      const itemId = "usr_" + randomUUID();
+      this.engine.upsertItem(st.sessionId, acc.turnId, {
+        id: itemId, seq: this.engine.allocateItemSeq(st.sessionId, acc.turnId, params.slot_id),
+        type: "user", parts: params.parts, client_msg_id: params.client_msg_id,
+      }, { slotId: params.slot_id });
+      acc.pendingLiveUserEchoItemIds.push(itemId);
+      this.handleSubagentUpdate(st, { subagentId: child, controllable: true }, "subagent_started");
+      return { outcome: "started", turn_id: acc.turnId, item_id: itemId };
     }
     const input: DispatchSendInput = {
       session_id: st.sessionId,
@@ -3491,7 +3732,16 @@ export class AgyAgentAdapter implements AapHandler {
       ...(params.command ? { command: params.command } : {}),
     };
     const delivery = params.delivery ?? "auto";
-    if (delivery === "queue") return this.enqueue(st, input);
+    if (delivery === "queue") {
+      if (!this.acp && st.running && !input.command) {
+        const { rpc } = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+        const blocks = await aapPartsToAgyPrompt(input.parts, undefined, this.promptEncodingOptions());
+        if (rpc instanceof NativeRuntime && await rpc.enqueue(st.sessionId, blocks, input.client_msg_id, signal)) {
+          return { outcome: "queued", queue_id: "native:" + input.client_msg_id };
+        }
+      }
+      return this.enqueue(st, input);
+    }
     if (delivery === "steer") {
       if (!st.running) throw new AapError("invalid_argument", "Cannot steer: no active turn");
       return this.steer(st, input, signal);
@@ -3517,9 +3767,10 @@ export class AgyAgentAdapter implements AapHandler {
     return { outcome: "queued", queue_id: id };
   }
 
-  protected promptEncodingOptions(): { inlineImageBytes: boolean; inlineAudioBytes: boolean } {
+  protected promptEncodingOptions() {
     const promptCaps = this.init.agentCapabilities?.promptCapabilities;
     return {
+      native: !this.acp,
       inlineImageBytes: promptCaps ? Boolean(promptCaps.image) : true,
       inlineAudioBytes: Boolean(promptCaps?.audio),
     };
@@ -3534,12 +3785,13 @@ export class AgyAgentAdapter implements AapHandler {
     if (!acc) throw new AapError("invalid_argument", "Cannot steer: no active turn");
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, signal);
+    if (worker.rpc instanceof NativeRuntime && input.command) throw new AapError("busy", "Wait for the current task before running a command");
     const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
     if (!st.running || st.activeTurn !== acc) {
       throw new AapError("invalid_argument", "Cannot steer: no active turn");
     }
     if (worker.rpc.isClosed) {
-      throw new AapError("internal", "Antigravity ACP worker connection is closed", { retryable: true });
+      throw new AapError("internal", "Antigravity connection is closed", { retryable: true });
     }
     const turnId = acc.turnId;
     this.flushPendingDeltas(st.sessionId);
@@ -3566,7 +3818,7 @@ export class AgyAgentAdapter implements AapHandler {
     // ownership (and final usage reporting) to this request.
     const promptKey = `prompt_${randomUUID()}`;
     st.activePrompts.add(promptKey);
-    void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
+    void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks, ...(!this.acp ? { clientMessageId: input.client_msg_id } : {}) }).then(
       (res) => {
         try {
           this.settlePrompt(st, turnId, promptKey, res);
@@ -3593,58 +3845,65 @@ export class AgyAgentAdapter implements AapHandler {
   ): Promise<SendResult> {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     await this.ensureSessionOpenOnWorker(st, worker, _signal);
-    const blocks = await aapPartsToAgyPrompt(input.parts, input.command, this.promptEncodingOptions());
-    const seq = this.engine.allocateTurnSeq(st.sessionId);
-    const turnId = `turn_${seq}`;
-    const now = new Date().toISOString();
-    this.engine.upsertTurn(st.sessionId, { id: turnId, seq, status: "running", started_at: now, items: [] });
-    const itemSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
-    const userItemId = `usr_${randomUUID()}`;
-    this.engine.upsertItem(st.sessionId, turnId, {
-      id: userItemId,
-      seq: itemSeq,
-      type: "user",
-      client_msg_id: input.client_msg_id,
-      ...(input.command ? { command: input.command } : {}),
-      parts: input.parts,
-    });
+    const native = worker.rpc instanceof NativeRuntime ? worker.rpc : undefined;
+    const blocks = await aapPartsToAgyPrompt(input.parts, native ? undefined : input.command, this.promptEncodingOptions());
+    if (native) await native.prepare(st.sessionId, _signal, input.command);
+    try {
+      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const turnId = `turn_${seq}`;
+      const now = new Date().toISOString();
+      this.engine.upsertTurn(st.sessionId, { id: turnId, seq, status: "running", started_at: now, items: [] });
+      const itemSeq = this.engine.allocateItemSeq(st.sessionId, turnId);
+      const userItemId = `usr_${randomUUID()}`;
+      this.engine.upsertItem(st.sessionId, turnId, {
+        id: userItemId,
+        seq: itemSeq,
+        type: "user",
+        client_msg_id: input.client_msg_id,
+        ...(input.command ? { command: input.command } : {}),
+        parts: input.parts,
+      });
 
-    const isCompact = isCompactCommandInput(input);
-    const startedAtMs = Date.now();
-    this.syncTranscriptTailBaseline(st);
+      const isCompact = isCompactCommandInput(input);
+      const startedAtMs = Date.now();
+      this.syncTranscriptTailBaseline(st);
 
-    const acc = this.newAccumulator(turnId);
-    acc.activeUserItemId = userItemId;
-    acc.pendingLiveUserEchoItemIds.push(userItemId);
-    acc.startedAtMs = startedAtMs;
-    if (isCompact) {
-      this.openManualCompactionNotice(st, acc);
+      const acc = this.newAccumulator(turnId);
+      acc.activeUserItemId = userItemId;
+      acc.pendingLiveUserEchoItemIds.push(userItemId);
+      acc.startedAtMs = startedAtMs;
+      if (isCompact) {
+        this.openManualCompactionNotice(st, acc);
+      }
+      st.activeTurn = acc;
+      const promptKey = `prompt_${randomUUID()}`;
+      st.activePrompts.add(promptKey);
+      st.running = true;
+      if (!native) this.startLiveCompactionWatcher(st);
+      this.persistSessionHeader(st, undefined, "running");
+
+      void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks, ...(!this.acp ? { clientMessageId: input.client_msg_id } : {}) }).then(
+        (res) => {
+          try {
+            this.settlePrompt(st, turnId, promptKey, res);
+          } catch {
+            // Never let a settled prompt tear down the notification pipeline.
+          }
+        },
+        (err: unknown) => {
+          try {
+            this.failPrompt(st, turnId, promptKey, err);
+          } catch {
+            // Same: keep the session reachable even if bookkeeping fails.
+          }
+        },
+      );
+
+      return { outcome: "started", turn_id: turnId, item_id: userItemId };
+    } catch (err) {
+      native?.releasePrepared(st.sessionId);
+      throw err;
     }
-    st.activeTurn = acc;
-    const promptKey = `prompt_${randomUUID()}`;
-    st.activePrompts.add(promptKey);
-    st.running = true;
-    this.startLiveCompactionWatcher(st);
-    this.persistSessionHeader(st, undefined, "running");
-
-    void worker.rpc.request<AgyPromptResult>("session/prompt", { sessionId: st.sessionId, prompt: blocks }).then(
-      (res) => {
-        try {
-          this.settlePrompt(st, turnId, promptKey, res);
-        } catch {
-          // Never let a settled prompt tear down the notification pipeline.
-        }
-      },
-      (err: unknown) => {
-        try {
-          this.failPrompt(st, turnId, promptKey, err);
-        } catch {
-          // Same: keep the session reachable even if bookkeeping fails.
-        }
-      },
-    );
-
-    return { outcome: "started", turn_id: turnId, item_id: userItemId };
   }
 
   protected settlePrompt(
@@ -3653,9 +3912,11 @@ export class AgyAgentAdapter implements AapHandler {
     promptKey: ID,
     res: AgyPromptResult | undefined,
   ): void {
-    st.activePrompts.delete(promptKey);
+    // A single native invocation can consume several queued turns. The
+    // prompt key owns the invocation, even after its first AAP turn ends.
+    if (!st.activePrompts.delete(promptKey)) return;
     this.applyPromptUsage(st.sessionId, res?.usage);
-    if (st.activeTurn?.turnId !== turnId) return;
+    if (this.acp && st.activeTurn?.turnId !== turnId) return;
     if (st.activePrompts.size > 0) return;
     const stopReason = typeof res?.stopReason === "string" ? res.stopReason : undefined;
     this.finishTurn(st, stopReason);
@@ -3764,7 +4025,9 @@ export class AgyAgentAdapter implements AapHandler {
     const tokensBefore = ref.tokensBefore ?? positiveIntOrUndefined(existing.ext?.["aap/tokens_before"]);
     if (tokensBefore !== undefined && tokensAfter >= tokensBefore) return;
     const prevAfter = positiveIntOrUndefined(existing.ext?.["aap/tokens_after"]);
-    if (prevAfter === tokensAfter) return;
+    // The first native usage after compaction belongs to the checkpoint.
+    // Later usage updates describe the growing conversation.
+    if (prevAfter === tokensAfter || (!this.acp && prevAfter !== undefined)) return;
     const nextExt: Record<string, unknown> = {
       ...(existing.ext ?? {}),
       ...(tokensBefore !== undefined ? { "aap/tokens_before": tokensBefore } : {}),
@@ -3876,7 +4139,9 @@ export class AgyAgentAdapter implements AapHandler {
     opts?: { turnId?: ID; retryOnce?: boolean },
   ): Promise<void> {
     if (this.closed || this.managedSessions.get(st.sessionId) !== st) return;
-    if (st.liveCompactionPollInFlight && !opts?.turnId) return;
+    // Native trajectories already carry CHECKPOINT. Reading the transcript as
+    // well can append the same notice a second time after the RPC completes.
+    if (!this.acp || (st.liveCompactionPollInFlight && !opts?.turnId)) return;
     const targetTurnId = opts?.turnId ?? st.activeTurn?.turnId;
     if (!targetTurnId) return;
 
@@ -3997,8 +4262,10 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected failPrompt(st: ManagedSessionState, turnId: ID, promptKey: ID, err: unknown): void {
-    st.activePrompts.delete(promptKey);
-    if (st.activeTurn?.turnId !== turnId) return;
+    // A single native invocation can consume several queued turns. The
+    // prompt key owns the invocation, even after its first AAP turn ends.
+    if (!st.activePrompts.delete(promptKey)) return;
+    if (this.acp && st.activeTurn?.turnId !== turnId) return;
     if (st.activePrompts.size > 0) return;
     this.flushPendingDeltas(st.sessionId);
     this.stopLiveCompactionWatcher(st);
@@ -4037,7 +4304,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (st.running) return;
     const queued = this.engine.getQueued(st.sessionId);
     const next = queued[0];
-    if (!next) return;
+    if (!next || next.id.startsWith("native:")) return;
     this.engine.setQueued(st.sessionId, queued.slice(1));
     try {
       await this.startTurn(
@@ -4085,7 +4352,13 @@ export class AgyAgentAdapter implements AapHandler {
     if (next.length === queued.length) {
       throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
     }
-    this.engine.setQueued(params.session_id, next);
+    if (params.queue_id.startsWith("native:")) {
+      const st = await this.ensureHydrated(params.session_id, _ctx.signal);
+      const { rpc } = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+      if (!(rpc instanceof NativeRuntime)) throw new AapError("busy", "Reconnect to Antigravity");
+      await rpc.dequeue(st.sessionId, params.queue_id, _ctx.signal);
+    }
+    this.engine.setQueued(params.session_id, this.engine.getQueued(params.session_id).filter(q => q.id !== params.queue_id));
     return { ok: true };
   }
 
@@ -4098,10 +4371,7 @@ export class AgyAgentAdapter implements AapHandler {
     const index = queued.findIndex((item) => item.id === params.queue_id);
     if (index === -1) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
     const message = queued[index]!;
-    this.engine.setQueued(
-      st.sessionId,
-      queued.filter((_, idx) => idx !== index),
-    );
+    await this.cancelQueued(params, ctx);
     const input: DispatchSendInput = {
       session_id: st.sessionId,
       client_msg_id: message.client_msg_id ?? message.id,
@@ -4119,6 +4389,14 @@ export class AgyAgentAdapter implements AapHandler {
   async interrupt(params: { session_id: ID; slot_id?: ID }, ctx: CallOptions): Promise<{ ok: true }> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     if (params.slot_id) {
+      const child = params.slot_id.slice("subagent:".length);
+      if (!this.acp && params.slot_id === this.slotIdForChild(child) && this.subagentParentMap.get(child) === st.sessionId) {
+        const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+        if (worker.rpc instanceof NativeRuntime) {
+          await worker.rpc.child(st.sessionId, child, undefined, ctx.signal);
+          return { ok: true };
+        }
+      }
       throw new AapError(
         "unsupported_capability",
         "Antigravity can only interrupt the whole session, not an individual subagent slot",
@@ -4130,7 +4408,8 @@ export class AgyAgentAdapter implements AapHandler {
 
   protected async interruptInternal(st: ManagedSessionState): Promise<void> {
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
-    if (!worker.rpc.isClosed) {
+    if (worker.rpc instanceof NativeRuntime) { if (st.running) await worker.rpc.cancel(st.sessionId); }
+    else if (!worker.rpc.isClosed) {
       try {
         worker.rpc.notify("session/cancel", { sessionId: st.sessionId });
       } catch {
@@ -4182,7 +4461,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (st.running) {
       throw new AapError("busy", "A turn is running; wait for it to finish before running a command");
     }
-    const definitions = st.commands.length > 0 ? st.commands : [...DEFAULT_AGY_COMMANDS];
+    const definitions = st.commands.length > 0 ? st.commands : (this.acp ? [...DEFAULT_AGY_COMMANDS] : []);
     const command = definitions.find((c) => c.id === params.command_id || c.name === params.command_id);
     if (!command) {
       throw new AapError(
@@ -4233,7 +4512,8 @@ export class AgyAgentAdapter implements AapHandler {
       if (interaction && !interaction.actions.some((action) => action.id === params.action_id)) {
         throw new AapError("invalid_argument", `Unknown permission option: ${params.action_id}`);
       }
-      result = { outcome: { outcome: "selected", optionId: params.action_id } };
+      result = { outcome: { outcome: "selected", optionId: params.action_id,
+        ...(params.action_id === "deny_instruction" && typeof params.input === "string" ? { instruction: params.input } : {}) } };
     } else {
       const action = interaction?.actions.find((entry) => entry.id === params.action_id);
       if (interaction && !action) {
@@ -4302,6 +4582,53 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected handleWorkerNotification(_worker: AgyWorkerInstance, method: string, params: unknown): void {
+    if (method === "native/summaries" && isRecord(params) && Array.isArray(params.sessions)) {
+      const remove = (id: string) => {
+        if (this.engine.hasSession(id) && !this.managedSessions.get(id)?.running) this.removeManagedSession(id);
+      };
+      if (Array.isArray(params.deletes)) for (const id of params.deletes) remove(id);
+      for (const row of params.sessions as AgySessionListEntry[]) {
+        const id = row.sessionId;
+        if (!id || this.deletedIds.has(id) || this.childIds.has(id)) continue;
+        if (row.archived) { this.archivedIds.add(id); remove(id); continue; }
+        this.archivedIds.delete(id);
+        const session = this.ensureManagedSession(id, { appDataDir: _worker.appDataDir, cwd: row.cwd, title: row.title ?? undefined,
+          updatedAt: row.updatedAt, createdAt: row.createdAt });
+        this.syncNativeMode(session, row.nativeMode);
+        this.listedIds.add(id);
+      }
+      return;
+    }
+    if (method.startsWith("native/") && isRecord(params) && typeof params.sessionId === "string") {
+      const st = this.managedSessions.get(params.sessionId);
+      if (!st) return;
+      if (method === "native/queue" && Array.isArray(params.queued)) {
+        const local = this.engine.getQueued(st.sessionId).filter(q => !q.id.startsWith("native:"));
+        this.engine.setQueued(st.sessionId, [...params.queued, ...local]);
+        return;
+      }
+      if (method === "native/checkpoint") {
+        this.flushPendingDeltas(st.sessionId);
+        const turns = this.engine.getTurns(st.sessionId);
+        const i = turns.findIndex(t => t.items.find(it => it.type === "user")?.stable_id === params.next);
+        const turn = turns[i - 1];
+        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } });
+        return;
+      }
+      if (st.activePrompts.size) return;
+      if (method === "native/start") {
+        st.running = true;
+        this.persistSessionHeader(st, undefined, "running");
+      } else if (method === "native/end") {
+        this.finishTurn(st, typeof params.stopReason === "string" ? params.stopReason : "end_turn");
+      } else if (method === "native/disconnected" && st.running) {
+        this.cancelPendingInteractions(st.sessionId);
+        st.running = false;
+        st.hydrated = false;
+        this.persistSessionHeader(st, undefined, "idle");
+      }
+      return;
+    }
     if (method === "session/update" && isRecord(params)) {
       const sid = typeof params.sessionId === "string" ? params.sessionId : undefined;
       const update = params.update as AgySessionUpdatePayload | undefined;
@@ -4361,7 +4688,7 @@ export class AgyAgentAdapter implements AapHandler {
       if (!st) return { outcome: { outcome: "cancelled" } };
 
       // Turbo runs all commands without prompting — auto-approve immediately even mid-turn.
-      if (this.permissionPreset === "turbo") {
+      if (this.permissionPreset === "turbo" && !(_worker.rpc instanceof NativeRuntime)) {
         const allow =
           req.options.find((opt) => opt.kind === "allow_always") ??
           req.options.find((opt) => opt.kind === "allow_once") ??

@@ -124,8 +124,8 @@ describe("AgyAgentAdapter — agent descriptor & workers", () => {
     assert.equal(fake.peers.length, 1);
     assert.equal(fake.primary().appDataDir, "antigravity-cli");
     const args = fake.spawnedArgs[0]!;
-    assert.equal(args[0], "acp");
-    assert.deepEqual(args.slice(1, 3), ["--gemini-dir", geminiDir]);
+    assert.ok(!args.includes("acp"));
+    assert.deepEqual(args.slice(0, 2), ["--gemini-dir", geminiDir]);
 
     const { agents } = await adapter.getAgents({}, ctx);
     assert.equal(agents.length, 1);

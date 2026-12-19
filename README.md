@@ -40,7 +40,7 @@ yarn test
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 适配器 |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code 适配器，通过 Claude Agent SDK 驱动 |
 | `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex 适配器，通过 `codex app-server` JSON-RPC 驱动 |
-| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity 适配器，通过 `agy acp` 驱动并读取本地数据目录 |
+| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity 适配器，通过原生 Connect RPC 和 Sidecar 驱动并读取本地数据目录，支持查看计划、控制子代理、分叉和回退 |
 | `@anywhere-labs/aap-adapter-pi` | [`adapters/pi/`](adapters/pi/README.md) | Pi 适配器，通过 `pi --mode rpc` 与本地 JSONL 树直读驱动，支持权限/计划模式与 Project Trust |
 
 ---
@@ -190,7 +190,7 @@ yarn --cwd examples/meshcall start
 | `@anywhere-labs/aap-adapter-acp` | 已完成 | ACP v2 / v1 协商、计划与子代理映射为 Slot、子 Slot 审批冒泡 |
 | `@anywhere-labs/aap-adapter-claude` | 已完成 | 基于 Claude Agent SDK；发送 / 排队 / 插话 / 中断、fork、rewind（对话与文件）、计划审阅、模型 / 思考强度 / 权限模式 |
 | `@anywhere-labs/aap-adapter-codex` | 已完成 | 通过 `codex app-server` 复用 Codex CLI / App 的线程与历史，支持审批、阻塞式提问和可稍后回答的异步表单，被其他进程占用时降级只读 |
-| `@anywhere-labs/aap-adapter-agy` | 已完成 | 基于 `agy acp`；CLI 与 Desktop 双数据目录、本地 transcript 兜底水合、计划 / 子代理 / 文档映射为 Slot |
+| `@anywhere-labs/aap-adapter-agy` | 已完成 | 通过原生后台实现会话交接，支持 CLI 与 Desktop 双数据目录、原生提问、斜杠命令、本地 transcript 兜底水合、计划 / 子代理 / 文档映射为 Slot，支持查看计划、控制子代理、分叉和回退 |
 | `@anywhere-labs/aap-adapter-pi` | 已完成 | 基于 `pi --mode rpc` 与零进程 JSONL 树；树形 rewind / 闭区间 fork、权限与计划审阅、Project Trust 交互、动态多模态与扩展事件桥接 |
 | `conformance` | 已完成 | 同一组测试在四种传输上运行（含加密隧道） |
 | `packages/aap-py`（Python SDK） | 计划中 | 基于 `uv` 与 Pydantic v2 |

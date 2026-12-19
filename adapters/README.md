@@ -13,7 +13,7 @@
 | [`@anywhere-labs/aap-adapter-acp`](acp/README.md)（`adapters/acp/`） | 已完成 | ACP v2 / v1 适配器（版本协商、权限与提问转为 `Interaction`、计划与子代理映射为 `Slot`） |
 | [`@anywhere-labs/aap-adapter-claude`](claude/README.md)（`adapters/claude/`） | 已完成 | Claude Code 适配器，经 Claude Agent SDK 驱动（非 ACP） |
 | [`@anywhere-labs/aap-adapter-codex`](codex/README.md)（`adapters/codex/`） | 已完成 | Codex 适配器，经 `codex app-server` JSON-RPC 驱动（非 ACP） |
-| [`@anywhere-labs/aap-adapter-agy`](agy/README.md)（`adapters/agy/`） | 已完成 | Antigravity 适配器，经 `agy acp` 驱动，并读取本地数据目录补全历史、标题与子代理 |
+| [`@anywhere-labs/aap-adapter-agy`](agy/README.md)（`adapters/agy/`） | 已完成 | Antigravity 适配器，经原生 Connect RPC 和 Sidecar 驱动，并读取本地数据目录补全历史、标题与子代理 |
 | [`@anywhere-labs/aap-adapter-pi`](pi/README.md)（`adapters/pi/`） | 已完成 | Pi 适配器，经 `pi --mode rpc` 与零进程 JSONL 树直读驱动，支持权限与计划模式、树形 rewind/fork 与 Project Trust |
 
 各适配器共用的子进程启动、stdio JSON-RPC 连接和错误映射工具位于 [`@anywhere-labs/aap/adapters`](../packages/aap-ts/src/adapters.ts)。

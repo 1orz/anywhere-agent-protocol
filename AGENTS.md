@@ -17,7 +17,7 @@
 | `adapters/acp/` | `@anywhere-labs/aap-adapter-acp`：ACP v2 / v1 自动协商双驱动适配器 | TypeScript、Yarn |
 | `adapters/claude/` | `@anywhere-labs/aap-adapter-claude`：经 Claude Agent SDK 驱动 Claude Code 的原生适配器 | TypeScript、Claude Agent SDK |
 | `adapters/codex/` | `@anywhere-labs/aap-adapter-codex`：经 `codex app-server` JSON-RPC 驱动 Codex 的原生适配器 | TypeScript、Yarn |
-| `adapters/agy/` | `@anywhere-labs/aap-adapter-agy`：经 `agy acp` 驱动并读取本地数据目录的 Antigravity 适配器 | TypeScript、Yarn |
+| `adapters/agy/` | `@anywhere-labs/aap-adapter-agy`：经原生 Connect RPC 和 Sidecar 驱动并读取本地数据目录的 Antigravity 适配器 | TypeScript、Yarn |
 | `adapters/pi/` | `@anywhere-labs/aap-adapter-pi`：经 `pi --mode rpc` 与本地 JSONL 树直读驱动的 Pi 原生适配器 | TypeScript、Yarn |
 | `examples/meshcall/` | 基于 MeshCall `LocalRouter` 承载 AAP 会话服务的可运行示例 | TypeScript、MeshCall |
 | `conformance/` | 跨 `stdio`、`WebSocket`、`HTTP+SSE`、`MeshCall + Noise_IK E2EE` 的一致性测试 | TypeScript、`node:test` |
