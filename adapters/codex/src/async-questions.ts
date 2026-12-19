@@ -1,3 +1,4 @@
+import type { ForkHistory } from "./fork-history.js";
 import { createHash } from "node:crypto";
 import { AapError, type AapSessionEngine, type ContentPart, type FormField, type Interaction } from "@anywhere-labs/aap";
 
@@ -124,6 +125,7 @@ export class AsyncQuestions {
     private readonly engine: AapSessionEngine,
     private readonly sessionId: string,
     private readonly hasReceipt?: (sessionId: string, interactionId: string) => boolean,
+    private readonly history?: ForkHistory,
   ) {}
 
   owns(id: string) { return id.startsWith("int_" + MESSAGE_PREFIX); }
@@ -136,7 +138,8 @@ export class AsyncQuestions {
     this.restore(turns);
   }
 
-  private show(form: Interaction): void {
+  private show(form: Interaction, replay = false): void {
+    if (this.history?.inheritedItem(form.turn_id, form.item_id, replay)) return;
     if (this.closed.has(form.id) || this.engine.getInteraction(this.sessionId, form.id)) return;
     if (this.hasReceipt?.(this.sessionId, form.id)) {
       this.closed.add(form.id);
@@ -174,7 +177,7 @@ export class AsyncQuestions {
       }
     }
     // History may omit items (summary/notLoaded). Only a reply or an explicit dismissal closes a live form.
-    for (const form of forms.values()) this.show(form);
+    for (const form of forms.values()) this.show(form, true);
   }
 
   async respond(
