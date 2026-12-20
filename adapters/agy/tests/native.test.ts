@@ -1536,3 +1536,44 @@ test("native generic tool steps format stepRenderInfo cleanly and large replays 
     assert.ok(backfilled.turns[0]?.items.some((it) => it.type === "tool" && (it.diffs?.length ?? 0) > 0));
   });
 });
+
+test("PROD_UI replay projects visible errors, question results, absolute media and edit locations without hidden housekeeping", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const file = join(process.cwd(), "photo.png");
+    const step = (type: string, payload: Payload) => ({ type: "CORTEX_STEP_TYPE_" + type, status: done, ...payload });
+    first.steps = [
+      step("USER_INPUT", { userInput: { media: [{ mimeType: "image/png", uri: file, displayName: "photo" }] } }),
+      step("GENERIC", { metadata: { toolCall: { name: "update_focus", id: "hidden" } },
+        generic: { result: { stepRenderInfo: { hidden: true, title: "internal", markdown: "private" } } } }),
+      step("SYSTEM_MESSAGE", { systemMessage: { eventType: "fork_notice", renderInfo: { title: "Forked", markdown: "from source" } } }),
+      step("SYSTEM_MESSAGE", { systemMessage: { message: "not for display", renderInfo: { hidden: true } } }),
+      step("ERROR_MESSAGE", { errorMessage: { shouldShowUser: true, error: { shortError: "Busy", userErrorMessage: "Try later" } } }),
+      step("ASK_QUESTION", { askQuestion: { questions: [{ question: "Pick one", options: [{ id: "x", text: "Green" }], selectedOptionIds: ["x"] }] } }),
+      step("CODE_ACTION", { codeAction: { actionSpec: { createFile: { path: file } }, actionResult: { edit: { absoluteUri: pathToFileURL(file).href, createFile: true } } } }),
+      step("RUN_COMMAND", { runCommand: { commandLine: "pwd", combinedOutput: { full: "unique result" }, exitCode: 0 } }),
+      response,
+    ];
+    await adapter.runSessionAction({ session_id: "first", action_id: "reload" }, {});
+    const snap = await until(adapter, "idle");
+    const items = snap.turns[0]!.items;
+    assert.deepEqual(items.map(it => it.type), ["user", "notice", "notice", "tool", "tool", "tool", "message"]);
+    assert.ok(items[0]?.type === "user" && items[0].parts[0]?.type === "attachment" && items[0].parts[0].path === file);
+    assert.ok(items[1]?.type === "notice" && items[1].title === "Forked");
+    assert.ok(items[2]?.type === "notice" && items[2].kind === "error" && items[2].detail === "Try later");
+    assert.ok(items[3]?.type === "tool" && items[3].title === "Pick one" && JSON.stringify(items[3].output).includes("Green"));
+    assert.ok(items[4]?.type === "tool" && items[4].kind === "write" && items[4].locations?.[0]?.path === file);
+    assert.equal(JSON.stringify(items[5]).split("unique result").length, 2);
+    assert.doesNotMatch(JSON.stringify(items), /private|not for display/);
+  });
+});
+
+test("completed history requests one cumulative diff per edited turn, even for a very long turn", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: {} };
+    first.steps = [prompt, ...Array(42).fill(edit), response, prompt, edit, response];
+    await adapter.runSessionAction({ session_id: "first", action_id: "reload" }, {});
+    const snap = await until(adapter, "idle");
+    assert.equal(first.calls.filter(m => m === "GetTurnDiff").length, 2);
+    assert.deepEqual(snap.turns.map(t => t.items.filter(it => it.type === "tool" && it.diffs?.length).length), [1, 1]);
+  });
+});
