@@ -9,7 +9,9 @@ import { describe, it } from "node:test";
 import {
   JsonRpcRemoteError,
   StdioJsonRpcConnection,
+  SESSION_TITLE_MAX_LENGTH,
   classifyAcpLikeDomainError,
+  clipSessionTitle,
   ensureWindowsHidePreloadScript,
   formatSlashCommandLine,
   inspectWindowsPeExecutable,
@@ -19,6 +21,7 @@ import {
   mapElicitationFields,
   mapElicitationInputToContent,
   normalizeCommandName,
+  resolveSessionTitle,
   resolveWindowsCmdShimToExe,
   resolveWindowsCmdShimToJs,
   resolveWindowsNativeExeFromJsLauncher,
@@ -834,5 +837,57 @@ console.log(JSON.stringify(seen));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("@anywhere-labs/aap/adapters session titles", () => {
+  it("clipSessionTitle collapses whitespace and clips long text with an ellipsis", () => {
+    assert.equal(clipSessionTitle("  fix\n the   login\tbug "), "fix the login bug");
+    const long = "x".repeat(SESSION_TITLE_MAX_LENGTH + 20);
+    const clipped = clipSessionTitle(long);
+    assert.equal(clipped.length, SESSION_TITLE_MAX_LENGTH);
+    assert.ok(clipped.endsWith("…"));
+    assert.equal(clipSessionTitle("abcdef", 4), "abc…");
+  });
+
+  it("resolveSessionTitle prefers an explicit title, which may change and is never clipped", () => {
+    const explicit = `Named ${"y".repeat(SESSION_TITLE_MAX_LENGTH)}`;
+    assert.deepEqual(
+      resolveSessionTitle({ explicit, current: "First prompt", derived: ["First prompt"], fallback: "Untitled" }),
+      { title: explicit, source: "explicit" },
+    );
+    assert.deepEqual(
+      resolveSessionTitle({ explicit: " Renamed\n again ", current: "Named", fallback: "Untitled" }),
+      { title: "Renamed again", source: "explicit" },
+    );
+  });
+
+  it("resolveSessionTitle keeps a title already shown instead of following newer conversation text", () => {
+    assert.deepEqual(
+      resolveSessionTitle({ current: "Fix the login bug", derived: ["thanks"], fallback: "Untitled" }),
+      { title: "Fix the login bug", source: "current" },
+    );
+  });
+
+  it("resolveSessionTitle replaces placeholders and the fallback with the first usable derived text", () => {
+    for (const current of ["New conversation", "Untitled", "", null, undefined]) {
+      assert.deepEqual(
+        resolveSessionTitle({
+          current,
+          derived: [undefined, "   ", "Fix the login bug", "thanks"],
+          placeholders: ["New conversation"],
+          fallback: "Untitled",
+        }),
+        { title: "Fix the login bug", source: "derived" },
+      );
+    }
+    assert.equal(resolveSessionTitle({ derived: ["z".repeat(200)], fallback: "Untitled", maxLength: 10 }).title, "zzzzzzzzz…");
+  });
+
+  it("resolveSessionTitle falls back when nothing else is usable", () => {
+    assert.deepEqual(resolveSessionTitle({ explicit: "  ", derived: [null, ""], fallback: "Untitled session" }), {
+      title: "Untitled session",
+      source: "fallback",
+    });
   });
 });

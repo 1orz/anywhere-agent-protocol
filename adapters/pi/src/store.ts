@@ -34,7 +34,7 @@ import type {
 } from "@anywhere-labs/aap";
 
 type NoticeTimelineItem = Extract<TimelineItem, { type: "notice" }>;
-import { parseUnifiedGitPatchToDiffs } from "@anywhere-labs/aap/adapters";
+import { parseUnifiedGitPatchToDiffs, resolveSessionTitle } from "@anywhere-labs/aap/adapters";
 
 import type {
   PiAgentMessage,
@@ -359,15 +359,6 @@ function userMessageToParts(msg: PiAgentMessage): ContentPart[] {
     }
   }
   return parts.length > 0 ? parts : [{ type: "text", text: "" }];
-}
-
-function summarizeTitleFromText(raw: string): string {
-  const cleaned = raw
-    .replace(/\r?\n+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
-  if (!cleaned) return "Untitled session";
-  return cleaned.length > 80 ? `${cleaned.slice(0, 77)}...` : cleaned;
 }
 
 // ── Tree parsing & timeline projection ─────────────────────────────────────────────────────────────
@@ -878,7 +869,8 @@ export function parsePiSessionFile(
   const mtimeIso = new Date(st.mtimeMs).toISOString();
   const updatedAt = lastTimestamp > mtimeIso ? lastTimestamp : mtimeIso;
   const createdAt = header.timestamp <= updatedAt ? header.timestamp : updatedAt;
-  const title = explicitName ?? (firstUserText ? summarizeTitleFromText(firstUserText) : "Untitled session");
+  // A `session_info` name is the user's own title; the first user message stands in for it.
+  const title = resolveSessionTitle({ explicit: explicitName, derived: [firstUserText], fallback: "Untitled session" }).title;
 
   const contextLimit =
     modelProvider && modelId ? options?.knownContextWindow?.(modelProvider, modelId) : undefined;

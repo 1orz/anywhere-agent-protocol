@@ -36,7 +36,7 @@ yarn test
 | --- | --- | --- |
 | `@anywhere-labs/aap` | [`packages/aap-ts/`](packages/aap-ts/README.md) | 协议 Schema（Zod）、客户端归约函数、`AapSessionEngine`、`stdio` / `WebSocket` / `HTTP + SSE` 传输 |
 | `@anywhere-labs/aap/meshcall` | [`packages/aap-ts/src/meshcall.ts`](packages/aap-ts/src/meshcall.ts) | MeshCall 绑定：`aap.v1.Agents` 与 `aap.v1.Sessions` 服务及对应客户端 |
-| `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | 适配器共用工具：子进程环境隔离与 Windows 启动、stdio JSON-RPC 连接、ACP 风格错误与表单映射 |
+| `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | 适配器共用工具：子进程环境隔离与 Windows 启动、stdio JSON-RPC 连接、ACP 风格错误与表单映射、会话标题解析 |
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 适配器 |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code 适配器，通过 Claude Agent SDK 驱动 |
 | `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex 适配器，通过 `codex app-server` JSON-RPC 驱动 |

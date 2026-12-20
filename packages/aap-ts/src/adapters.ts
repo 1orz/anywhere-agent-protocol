@@ -35,6 +35,78 @@ export function formatSlashCommandLine(command: CommandInvocation): string {
   return trimmedArgs ? `/${cleanName} ${trimmedArgs}` : `/${cleanName}`;
 }
 
+// ── Session titles ───────────────────────────────────────────────────────────────────────────────────────────
+
+/** Longest title taken from conversation text, in characters, before it is clipped with an ellipsis. */
+export const SESSION_TITLE_MAX_LENGTH = 80;
+
+/** Where a resolved session title came from. */
+export type SessionTitleSource = "explicit" | "current" | "derived" | "fallback";
+
+/**
+ * What an adapter knows about a session's title, mapped from its agent's own fields. Agents differ in what they store
+ * (a rename, an AI title, a thread name, a preview, the first or the latest prompt), but they all fit these slots.
+ */
+export interface SessionTitleInput {
+  /**
+   * A title the user or the agent chose: a rename, an AI-generated title, a thread name. It always wins and may change
+   * at any time. Only whitespace is normalized, the text is never clipped.
+   */
+  explicit?: string | null;
+  /**
+   * The title the session shows now. Without an explicit title it is kept as it is, so a title taken from the
+   * conversation never changes once shown, even if the text it came from does. Placeholders and the fallback are not
+   * kept.
+   */
+  current?: string | null;
+  /**
+   * Text taken from the conversation, best first: the first user prompt, then whatever can stand in for it when it is
+   * missing. A value that follows the latest message (such as Claude Code's `lastPrompt`) belongs after the first
+   * prompt, never before it.
+   */
+  derived?: ReadonlyArray<string | null | undefined>;
+  /** Titles that only stand in until a real one is known, such as "New conversation". */
+  placeholders?: readonly string[];
+  /** Shown when nothing else is available, and treated as a placeholder. */
+  fallback: string;
+  /** Overrides {@link SESSION_TITLE_MAX_LENGTH} for derived titles. */
+  maxLength?: number;
+}
+
+export interface ResolvedSessionTitle {
+  title: string;
+  source: SessionTitleSource;
+}
+
+function collapseTitleWhitespace(text: string | null | undefined): string {
+  return typeof text === "string" ? text.replace(/\s+/gu, " ").trim() : "";
+}
+
+/** Collapses whitespace in conversation text and clips it to a title, ending a clipped title with `…`. */
+export function clipSessionTitle(text: string, maxLength: number = SESSION_TITLE_MAX_LENGTH): string {
+  const one = collapseTitleWhitespace(text);
+  return one.length > maxLength ? `${one.slice(0, Math.max(1, maxLength - 1))}…` : one;
+}
+
+/**
+ * Picks a session's title the same way for every agent: an explicit title first, then the title already shown, then
+ * the first usable text from the conversation, then the fallback. Keeping the title already shown is what stops a
+ * title derived from the conversation from following the latest message.
+ */
+export function resolveSessionTitle(input: SessionTitleInput): ResolvedSessionTitle {
+  const explicit = collapseTitleWhitespace(input.explicit);
+  if (explicit) return { title: explicit, source: "explicit" };
+  const current = collapseTitleWhitespace(input.current);
+  if (current && current !== collapseTitleWhitespace(input.fallback) && !input.placeholders?.some((p) => collapseTitleWhitespace(p) === current)) {
+    return { title: current, source: "current" };
+  }
+  for (const candidate of input.derived ?? []) {
+    const derived = clipSessionTitle(candidate ?? "", input.maxLength);
+    if (derived) return { title: derived, source: "derived" };
+  }
+  return { title: input.fallback, source: "fallback" };
+}
+
 // ── Windows executable / npm shim spawning helpers ───────────────────────────────────────────────────────────
 
 const WINDOWS_CMD_EXT_RE = /\.(?:cmd|bat)$/iu;

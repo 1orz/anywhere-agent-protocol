@@ -47,8 +47,10 @@ import {
 import {
   isWindowsPosixShim,
   mapElicitationFields,
+  clipSessionTitle,
   mapElicitationInputToContent,
   normalizeCommandName,
+  resolveSessionTitle,
   resolveWindowsCmdShimToExe,
   resolveWindowsCmdShimToJs,
   sanitizeChildEnv,
@@ -407,17 +409,23 @@ function clip(text: string, max: number): string {
 }
 
 /**
- * A listed session's title: its custom or AI title, else its first prompt. The SDK's `summary` puts the latest prompt
- * ahead of the first one, which would rename the conversation after every turn, so it is only a last resort (a
- * compaction continuation has no first prompt).
+ * A listed session's title. `customTitle` is the `/rename` or AI title. The SDK's `summary` falls back to the latest
+ * prompt ahead of the first one, which would rename the conversation after every turn, so it only stands in for a
+ * missing first prompt (a compaction continuation has none).
  */
-function sessionTitle(info: SDKSessionInfo): string {
-  return clip(info.customTitle || info.firstPrompt || info.summary || "Untitled", 80);
+function sessionTitle(info: SDKSessionInfo, current?: string): string {
+  return resolveSessionTitle({
+    explicit: info.customTitle,
+    current,
+    derived: [info.firstPrompt, info.summary],
+    placeholders: [DEFAULT_TITLE],
+    fallback: "Untitled",
+  }).title;
 }
 
 /** The title the SDK itself shows for a listed session (`summary` already prefers the custom title). */
 function sdkListedTitle(info: SDKSessionInfo): string {
-  return clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
+  return resolveSessionTitle({ explicit: info.customTitle, derived: [info.summary, info.firstPrompt], fallback: "Untitled" }).title;
 }
 
 function isMode(value: unknown): value is PermissionMode {
@@ -755,7 +763,11 @@ export class ClaudeAgentAdapter implements AapHandler {
           known.seenModified = info.lastModified;
           known.hydration = null;
           known.listedTitle = sdkListedTitle(info);
-          this.engine.updateSession(known.id, (cur) => ({ ...cur, title, updated_at: iso(info.lastModified) }));
+          this.engine.updateSession(known.id, (cur) => ({
+            ...cur,
+            title: sessionTitle(info, cur.title),
+            updated_at: iso(info.lastModified),
+          }));
         }
       } finally {
         this.listInflight = null;
@@ -1691,7 +1703,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     });
     const session = this.engine.getSession(st.id);
     const text = input.parts.map((p) => (p.type === "text" ? p.text : "")).join(" ");
-    const title = session.title === DEFAULT_TITLE && (text.trim() || input.command) ? clip(text.trim() || `/${input.command!.name}`, 60) : undefined;
+    const title = session.title === DEFAULT_TITLE && (text.trim() || input.command) ? clipSessionTitle(text.trim() || `/${input.command!.name}`) : undefined;
     this.syncHeader(st, title ? { title } : {});
     live.input.push(message);
     return { outcome: "started", turn_id: uuid, item_id: itemId };

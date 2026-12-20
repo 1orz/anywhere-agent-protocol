@@ -17,3 +17,20 @@
 | [`@anywhere-labs/aap-adapter-pi`](pi/README.md)（`adapters/pi/`） | 已完成 | Pi 适配器，经 `pi --mode rpc` 与零进程 JSONL 树直读驱动，支持权限与计划模式、树形 rewind/fork 与 Project Trust |
 
 各适配器共用的子进程启动、stdio JSON-RPC 连接和错误映射工具位于 [`@anywhere-labs/aap/adapters`](../packages/aap-ts/src/adapters.ts)。
+
+### 会话标题
+
+会话标题统一由 `resolveSessionTitle` 决定，适配器只负责把 Agent 自己的字段对应到下面几类：
+
+- `explicit`：用户或 Agent 明确起的名字，例如改名、AI 生成的标题、线程名。始终优先，可以随时变化，不截断；
+- `current`：会话当前显示的标题。没有明确标题时保持不变，所以从对话内容得到的标题一旦显示就不会再变；
+- `derived`：从对话内容取的文字，按优先级排列，首条用户消息排在最前。会随最新消息变化的字段（例如 Claude Code 的 `lastPrompt`）只能排在首条用户消息之后，用来补位；
+- `placeholders` 与 `fallback`：「New conversation」之类的占位标题，以及什么都没有时显示的标题，出现真实标题后会被替换。
+
+| 适配器 | `explicit` | `derived` |
+| --- | --- | --- |
+| Claude Code | `customTitle`（`/rename` 或 AI 标题） | 首条提示词，其次是 SDK 的 `summary` |
+| Codex | 线程 `name` | `preview`（首条用户消息） |
+| Antigravity | 原生标题或注释标题 | `preview` 的首行 |
+| Pi | `session_info` 名称 | 首条用户消息 |
+| ACP | Agent 提供的标题，直接透传 | 无 |

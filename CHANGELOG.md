@@ -2,7 +2,7 @@
 
 ## 未发布
 
-- Claude Code 对话的标题固定使用首条提示词，不会再随每轮对话变成最后一条提示词；用 `/rename` 设置的名字和 AI 生成的标题仍然优先。（[#34](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/34)）
+- Claude Code 对话的标题固定使用首条提示词，不会再随每轮对话变成最后一条提示词；用 `/rename` 设置的名字和 AI 生成的标题仍然优先。所有适配器改用同一套标题规则：明确起的名字始终优先且不再被截断，从对话内容得到的标题显示后不再变化。（[#34](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/34)）
 
 - Codex 分叉对话保留原有消息，子代理的审批和提问只发给所属对话，已跳过的问题不会在分叉中再次弹出。（[#29](https://github.com/anywhere-labs/anywhere-agent-protocol/pull/29)）
 

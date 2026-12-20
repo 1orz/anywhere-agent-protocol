@@ -163,6 +163,20 @@ describe('ClaudeAgentAdapter — sessions', () => {
     assert.equal((await title()).title, 'Login fix');
   });
 
+  it('keeps the title of a session without a first prompt when its latest prompt changes', async () => {
+    const h = await setup();
+    const born = Date.now() - 60_000;
+    await addDisk(h, { id: 's-nofirst', cwd: h.cwd, lastPrompt: 'Carry on with the refactor', createdAt: born, modified: born, messages: [] });
+    const title = async () => (await h.adapter.getSession({ session_id: 's-nofirst' }, ctx)).session.title;
+    assert.equal(await title(), 'Carry on with the refactor');
+
+    const stored = h.fake.sessions.get('s-nofirst')!;
+    stored.lastPrompt = 'ok';
+    stored.modified = born + 30_000;
+    await addDisk(h, { id: 's-rescan-3', cwd: h.cwd, messages: [] });
+    assert.equal(await title(), 'Carry on with the refactor');
+  });
+
   it('rebuilds the timeline of a stored session', async () => {
     const h = await setup();
     await addDisk(h, { id: 's1', cwd: h.cwd, messages: [userMsg('u1', 'first'), assistantMsg('a1', 'one'), userMsg('u2', 'second'), assistantMsg('a2', 'two')] });

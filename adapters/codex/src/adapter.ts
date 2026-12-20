@@ -49,6 +49,7 @@ import {
   formatSlashCommandLine,
   mapElicitationFields,
   mapElicitationInputToContent,
+  resolveSessionTitle,
   type ElicitationRequestedSchema,
 } from "@anywhere-labs/aap/adapters";
 
@@ -1193,7 +1194,7 @@ export class CodexAdapter implements AapHandler {
       case "thread/name/updated":
         if (typeof p.threadName === "string" && p.threadName) {
           st.autoTitle = undefined;
-          const title = this.clipText(p.threadName, 80);
+          const title = resolveSessionTitle({ explicit: p.threadName, fallback: "Untitled" }).title;
           this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
         }
         return;
@@ -1623,17 +1624,19 @@ export class CodexAdapter implements AapHandler {
     return one.length > max ? `${one.slice(0, max - 1)}…` : one;
   }
 
+  /**
+   * A thread's `name` is the user's or Codex's own title; its `preview` is the first user message, which stands in for
+   * a missing name (cleaned of attachment markers and the workspace path).
+   */
   protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd?: string): string | undefined;
   protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd: string | undefined, fallback: string): string;
   protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd?: string, fallback?: string): string | undefined {
-    if (typeof thread.name === "string" && thread.name.trim()) {
-      return this.clipText(thread.name, 80);
-    }
-    if (typeof thread.preview === "string" && thread.preview.trim()) {
-      const sanitized = sanitizePreviewTitle(thread.preview, cwd);
-      if (sanitized) return this.clipText(sanitized, 80);
-    }
-    return fallback;
+    const resolved = resolveSessionTitle({
+      explicit: typeof thread.name === "string" ? thread.name : undefined,
+      derived: [typeof thread.preview === "string" ? sanitizePreviewTitle(thread.preview, cwd) : undefined],
+      fallback: fallback ?? "",
+    });
+    return resolved.source === "fallback" ? fallback : resolved.title;
   }
 
   protected newState(

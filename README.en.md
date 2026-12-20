@@ -36,7 +36,7 @@ Packages:
 | --- | --- | --- |
 | `@anywhere-labs/aap` | [`packages/aap-ts/`](packages/aap-ts/README.md) | Protocol schemas (Zod), client reducers, `AapSessionEngine`, `stdio` / `WebSocket` / `HTTP + SSE` transports |
 | `@anywhere-labs/aap/meshcall` | [`packages/aap-ts/src/meshcall.ts`](packages/aap-ts/src/meshcall.ts) | MeshCall binding: `aap.v1.Agents` and `aap.v1.Sessions` services plus a client |
-| `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | Shared adapter utilities: child-process env isolation and Windows launching, stdio JSON-RPC connection, ACP-style error and form mapping |
+| `@anywhere-labs/aap/adapters` | [`packages/aap-ts/src/adapters.ts`](packages/aap-ts/src/adapters.ts) | Shared adapter utilities: child-process env isolation and Windows launching, stdio JSON-RPC connection, ACP-style error and form mapping, session title resolution |
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code adapter, driven through the Claude Agent SDK |
 | `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex adapter, driven through the `codex app-server` JSON-RPC protocol |
