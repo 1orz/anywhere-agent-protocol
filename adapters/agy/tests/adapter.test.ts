@@ -2098,3 +2098,109 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
     }
   });
 });
+
+describe("Antigravity active-branch history", () => {
+  // Small length-delimited fields from the CortexStep, UserInput, Media and PlannerResponse descriptors.
+  const field = (tag: number, value: string | Buffer) => {
+    const data = Buffer.from(value);
+    const key = tag * 8 + 2;
+    assert.ok(data.length < 128);
+    return Buffer.concat([Buffer.from([...(key < 128 ? [key] : [key % 128 + 128, key >> 7]), data.length]), data]);
+  };
+  const input = (text: string, image?: string) => field(19, Buffer.concat([
+    ...(text ? [field(2, text)] : []),
+    ...(image ? [field(9, Buffer.concat([field(1, "image/png"), field(5, image)]))] : []),
+  ]));
+  const createDb = (root: string, id: string, rows: [number, number, Buffer][], owner = id) => {
+    const dir = path.join(root, "antigravity-cli", "conversations");
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(path.join(dir, id + ".db"));
+    try {
+      db.exec("CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT); CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, status INTEGER, step_payload BLOB)");
+      db.prepare("INSERT INTO trajectory_meta VALUES('track', ?)").run(owner);
+      for (const [idx, type, data] of rows) db.prepare("INSERT INTO steps VALUES(?, ?, 0, 3, ?)").run(idx, type, data);
+    } finally { db.close(); }
+  };
+
+  it("publishes a read-only loading snapshot before delayed ACP, then a new epoch with adjacent prompts, media and errors", async () => {
+    const { adapter, geminiDir, fake } = await setup();
+    const id = "recent";
+    const image = path.join(geminiDir, "sample.png");
+    createDb(geminiDir, id, [
+      [500, 14, input("one")], [501, 14, input("two", image)],
+      [502, 14, input("", image)], [503, 15, field(20, field(1, "answer"))],
+      [504, 17, field(24, field(3, field(2, "busy")))],
+    ]);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const peer = fake.primary();
+    peer.on("session/load", async () => {
+      await gate;
+      for (const text of ["one", "two"]) peer.update(id, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+      for (const [idx, text] of [[503, "answer"], [504, "busy"]]) {
+        peer.update(id, { sessionUpdate: "agent_message_chunk", messageId: "step-" + idx, content: { type: "text", text } });
+      }
+      return {};
+    });
+    const it = adapter.watchSession({ session_id: id, max_turns: 1 }, ctx)[Symbol.asyncIterator]();
+    try {
+      const first = (await it.next()).value;
+      assert.equal(first.type, "snapshot");
+      assert.equal(first.snapshot.load.state, "loading");
+      assert.equal(first.snapshot.session.capabilities.send.available, false);
+      assert.equal(first.snapshot.turns.length, 1);
+      assert.equal(first.snapshot.turns[0].items[0].parts[0].path, image);
+      assert.equal(first.snapshot.turns[0].items[1].parts[0].text, "answer");
+      release();
+      const ready = (await it.next()).value;
+      assert.equal(ready.snapshot.load.state, "ready");
+      assert.notEqual(ready.snapshot.epoch, first.snapshot.epoch);
+      assert.ok(ready.snapshot.session.capabilities.send.available);
+      const snap = await adapter.getSnapshot({ session_id: id }, ctx);
+      assert.deepEqual(snap.turns.map(t => t.items.map(item => item.type)), [["user"], ["user"], ["user", "message", "notice"]]);
+      const mixed = snap.turns[1]!.items[0]!;
+      assert.ok(mixed.type === "user" && mixed.parts[1]?.type === "attachment");
+      assert.equal(peer.requestsOf("session/load").length, 1);
+    } finally { release(); await it.return?.(); }
+  });
+
+  it("skips a foreign or corrupted local database and never guesses a checklist from another trajectory", async () => {
+    const { geminiDir } = await setup();
+    const { acpReplayIndex, checklistArguments } = await import("../src/native/local-history.js");
+    createDb(geminiDir, "foreign", [[500, 14, input("foreign")]], "someone-else");
+    createDb(geminiDir, "broken", [[500, 14, Buffer.from([0x9a, 1, 88])]]);
+    for (const id of ["foreign", "broken"]) assert.equal(acpReplayIndex(geminiDir, "antigravity-cli", id), undefined);
+    const args = { steps: [{ title: "Check", status: "done" }] };
+    const call = Buffer.concat([field(1, "call"), field(2, "update_steps"), field(3, JSON.stringify(args))]);
+    createDb(geminiDir, "todos", [[501, 132, field(5, field(4, call))]]);
+    const read = (track: string, id: string) => checklistArguments(geminiDir, "antigravity-cli", "todos", track, new Map([[501, id]]));
+    assert.equal(read("wrong", "call"), undefined);
+    assert.equal(read("track", "unrelated"), undefined);
+    assert.deepEqual(read("track", "call")?.args, args);
+  });
+
+  it("keeps a large last turn intact and makes earlier turns available through the same epoch", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    const id = "big";
+    createDb(geminiDir, id, [[0, 14, input("first")], [2, 14, input("last")]]);
+    const large = "m".repeat(1024 * 1024);
+    fake.primary().on("session/load", () => {
+      for (const text of ["first", "last"]) {
+        fake.primary().update(id, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+        fake.primary().update(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: text === "first" ? "old" : large } });
+      }
+      return {};
+    });
+    const it = adapter.watchSession({ session_id: id, max_turns: 12 }, ctx)[Symbol.asyncIterator]();
+    try {
+      const { snapshot } = (await it.next()).value;
+      assert.equal(snapshot.load.state, "ready");
+      assert.equal(snapshot.has_more, true);
+      assert.equal(snapshot.turns.length, 1);
+      assert.equal(snapshot.turns[0].items[1].parts[0].text.length, large.length);
+      const page = await adapter.getTimeline({ session_id: id, epoch: snapshot.epoch, max_turns: 12, before_turn_seq: snapshot.turns[0].seq }, ctx);
+      assert.equal(page.turns.length, 1);
+      assert.equal(page.has_more, false);
+    } finally { await it.return?.(); }
+  });
+});

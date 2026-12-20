@@ -1,3 +1,4 @@
+import { acpReplayIndex, boundWatchSnapshot, loadingPreview } from "./native/local-history.js";
 import { modeSelection } from "./native/mode.js";
 import { families } from "./native/models.js";
 import { serverPath } from "./native/server.js";
@@ -403,6 +404,7 @@ interface ManagedSessionState {
   hydrating: Promise<void> | null;
   /** Set while `session/load` replays history so chunks build completed turns with preserved timestamps. */
   replaying: boolean;
+  replayIndex?: ReturnType<typeof acpReplayIndex>;
   hydratingUpdatedAt: string | null;
   running: boolean;
   /** Request keys of in-flight `session/prompt` calls (steering supersedes the earlier prompt on the same turn). */
@@ -1683,6 +1685,31 @@ export class AgyAgentAdapter implements AapHandler {
     // discriminator; read through an untyped record and validate each field explicitly instead.
     const raw = update as unknown as Record<string, unknown>;
     const kind = typeof raw.sessionUpdate === "string" ? raw.sessionUpdate : "";
+    if (!slotId && st.replayIndex) {
+      const id = nativeMessageId(raw);
+      const content = raw.content;
+      if (kind === "user_message_chunk" && !id && isRecord(content) && content.type === "text" && typeof content.text === "string") {
+        const user = st.replayIndex.consume(content.text);
+        if (user) {
+          const messageId = "step-" + user.idx;
+          this.handleUserChunk(st, content as AgyContentBlock, { messageId });
+          for (const part of user.media) this.upsertUserChunk(st, this.ensureTurnAccumulator(st), undefined, messageId, part);
+          return;
+        }
+      }
+      if (id && (kind === "agent_message_chunk" || kind === "agent_thought_chunk")) {
+        const user = st.replayIndex.consume(undefined, id);
+        if (user) {
+          const messageId = "step-" + user.idx;
+          if (st.activeTurn) this.splitTurnIfNeeded(st, st.activeTurn, messageId);
+          for (const part of user.media) this.upsertUserChunk(st, this.ensureTurnAccumulator(st), undefined, messageId, part);
+        }
+        if (kind === "agent_message_chunk" && st.replayIndex.errors.has(id) && isRecord(content)) {
+          this.applyUpdateToTarget(st, { sessionUpdate: "notice", messageId: id, kind: "error", title: "Error", detail: content.text });
+          return;
+        }
+      }
+    }
     switch (kind) {
       case "user_message": {
         const content = raw.content;
@@ -2508,6 +2535,7 @@ export class AgyAgentAdapter implements AapHandler {
       this.persistSessionHeader(st);
       this.engine.pushSnapshotToWatchers(sessionId);
     } finally {
+      st.replayIndex = undefined;
       st.replaying = false;
       st.hydratingUpdatedAt = null;
     }
@@ -2551,6 +2579,7 @@ export class AgyAgentAdapter implements AapHandler {
 
     const params = { sessionId: st.sessionId, cwd: st.cwd, mcpServers: [] };
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (this.acp && diskDir) st.replayIndex = acpReplayIndex(this.geminiDir, diskDir, st.sessionId);
     try {
       const loaded = await worker.rpc.request<AgySessionSetupResult>(
         "session/load",
@@ -2565,6 +2594,7 @@ export class AgyAgentAdapter implements AapHandler {
         inferSessionAppDataDir(this.geminiDir, st.sessionId, this.appDataDirs());
       if (!other || other === st.appDataDir) throw err;
       st.appDataDir = other;
+      st.replayIndex = undefined;
       const moved = await this.pool.ensureWorker(other, st.agentPersona);
       const loaded = await moved.rpc.request<AgySessionSetupResult>(
         "session/load",
@@ -3684,16 +3714,30 @@ export class AgyAgentAdapter implements AapHandler {
     params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
     ctx: CallOptions,
   ): AsyncIterable<WatchEvent> {
-    const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    ctx.signal?.throwIfAborted();
+    const hydration = this.ensureHydrated(params.session_id, ctx.signal);
+    const pending = this.managedSessions.get(params.session_id);
+    if (pending?.hydrating && !pending.everHydratedOnce && (params.max_turns ?? 50) > 0) {
+      // The consumer may stop after the preview. Keep the shared hydration
+      // independent of this watch and observe rejection even on early return.
+      void hydration.catch(() => {});
+      const preview = loadingPreview(this.geminiDir, pending.appDataDir, pending.sessionId, params.max_turns ?? 50,
+        this.engine.getSnapshot(pending.sessionId, 0, { includeCommands: false, slotKinds: params.slot_kinds }));
+      if (preview) yield { type: "snapshot", snapshot: preview };
+    }
+    const st = await hydration;
+    ctx.signal?.throwIfAborted();
     this.flushPendingDeltas(st.sessionId);
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     const stop = worker.rpc instanceof NativeRuntime ? worker.rpc.observe(st.sessionId) : undefined;
     this.startSlotWatcher(st);
     try {
-      yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
+      for await (const event of this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
         ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
         ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
-      });
+      })) {
+        yield event.type === "snapshot" ? { ...event, snapshot: boundWatchSnapshot(event.snapshot) } : event;
+      }
     } finally {
       stop?.();
       this.stopSlotWatcher(st);
@@ -4656,6 +4700,11 @@ export class AgyAgentAdapter implements AapHandler {
     if (method.startsWith("native/") && isRecord(params) && typeof params.sessionId === "string") {
       const st = this.managedSessions.get(params.sessionId);
       if (!st) return;
+      if (method === "native/checklist") {
+        const entries = parseAgyUpdateStepsInput(params.args);
+        if (entries) this.upsertTodosChecklist(st, entries, { silent: st.replaying });
+        return;
+      }
       if (method === "native/queue" && Array.isArray(params.queued)) {
         const local = this.engine.getQueued(st.sessionId).filter(q => !q.id.startsWith("native:"));
         this.engine.setQueued(st.sessionId, [...params.queued, ...local]);

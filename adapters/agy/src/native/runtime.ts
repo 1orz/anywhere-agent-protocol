@@ -1,3 +1,4 @@
+import { checklistArguments } from "./local-history.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
 import { isAgyPermissionPreset, type AgyPermissionPreset } from "../store.js";
@@ -118,7 +119,7 @@ export class NativeRuntime {
   private readonly listeners = new Set<AgyNotificationHandler>();
   private readonly closing = new Set<(reason?: string) => void>();
   private ask: AgyRequestHandler = async () => ({});
-  constructor(options: RuntimeOptions) {
+  constructor(private readonly options: RuntimeOptions) {
     const { appDataDir, geminiDir, native, defaultCwd, env } = options;
     const shared = appDataDir === "antigravity";
     this.handoff = new Handoff({
@@ -407,6 +408,16 @@ export class NativeRuntime {
 
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask, indices);
+    const checklists = new Map<number, string>();
+    const addChecklist = (i: number) => {
+      const step = view.steps[i];
+      const call = step?.metadata?.toolCall;
+      if (call?.name === "update_steps" && call.id && step?.status?.endsWith("_DONE")) checklists.set(i, call.id);
+    };
+    if (indices) indices.slice().sort((a, b) => b - a).forEach(addChecklist);
+    else for (let i = view.steps.length - 1; i >= startIndex; i--) addChecklist(i);
+    const todo = checklistArguments(this.options.geminiDir, this.options.appDataDir, id, view.track, checklists);
+    if (todo) this.emit("native/checklist", { sessionId: id, args: todo.args });
     state.wasRunning = !view.idle;
     const backfillSignal = (!indices && (olderDiffIndices.length || server.supportsRevert !== false))
       ? this.resetBackfill(state)
