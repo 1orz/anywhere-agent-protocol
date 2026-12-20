@@ -4,7 +4,7 @@ export const service = "/exa.language_server_pb.LanguageServerService/";
 export const unary = [
   "FetchAdminControls", "GetAuthStatus", "GetUserStatus", "GetRevertPreview", "RevertToCascadeStep", "GetTurnDiff",
   "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
-  "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory", "GetCascadeTrajectorySteps",
+  "RequestAgentStatePageUpdate", "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory", "GetCascadeTrajectorySteps",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
   "DeleteAgentMessage", "DeleteCascadeTrajectory", "ForkConversation", "UpdateConversationAnnotations", "HandleCascadeUserInteraction", "CancelCascadeInvocation",
 ] as const;
@@ -17,6 +17,7 @@ export interface Backend {
   readonly supportsQueue?: boolean;
   readonly supportsRevert?: boolean;
   readonly supportsStepPages?: boolean;
+  readonly supportsPageUpdate?: boolean;
   readonly exited?: boolean;
   readonly kind: "managed" | "desktop";
   call(method: Method, body?: Payload, signal?: AbortSignal): Promise<Payload>;
@@ -110,7 +111,7 @@ export function connect(id: string, address: Address, close: () => Promise<void>
     });
   }
   return {
-    id, kind: ipc ? "desktop" : "managed", close,
+    id, kind: ipc ? "desktop" : "managed", close, supportsPageUpdate: !ipc,
     async call(method, body = {}, signal) {
       const timeout = AbortSignal.timeout(20_000);
       return json(await post(method, Buffer.from(JSON.stringify(body)), false,

@@ -1,3 +1,4 @@
+import { slice, type StepWindow } from "./window.js";
 import { historyPage, type HistoryWindow } from "./pages.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
@@ -7,7 +8,7 @@ import { selectCreationModel, selectedModel, setup } from "./models.js";
 import { followSteps } from "./feed.js";
 import { NativeQueue } from "./queue.js";
 import { ChildTimelines } from "./children.js";
-import { boundary } from "./history.js";
+import { boundary, hasPrompt } from "./history.js";
 import type { Turn } from "@anywhere-labs/aap";
 import { commandItems, commandList, commands } from "./commands.js";
 import { launchHub } from "./hub.js";
@@ -64,6 +65,7 @@ interface Session extends Projection {
   active?: Promise<{ stopReason: string }>;
   wasRunning?: boolean;
   watching?: AbortController;
+  reader?: StepWindow;
 
   reserved?: Lease;
   editing?: boolean;
@@ -191,6 +193,7 @@ export class NativeRuntime {
   private forget(id: string) {
     const state = this.sessions.get(id);
     state?.watching?.abort();
+    state?.reader?.close();
     state?.backfill?.abort();
     state?.reserved?.release();
     state?.approvals.forEach(ctrl => ctrl.abort());
@@ -406,8 +409,10 @@ export class NativeRuntime {
       }
     }
 
+    const checklist = await this.checklist(id, state, server, view, indices);
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask, indices);
+    if (checklist) this.emit("native/checklist", { sessionId: id, args: checklist });
     state.wasRunning = !view.idle;
     const backfillSignal = (!indices && (olderDiffIndices.length || server.supportsRevert !== false))
       ? this.resetBackfill(state)
@@ -417,6 +422,26 @@ export class NativeRuntime {
     }
     if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view, backfillSignal, defer);
     if (!indices || view.idle || indices.some(i => view.steps[i]?.invokeSubagent)) await this.children.update(id, server, view);
+  }
+
+  // PROD_UI omits tool arguments. Ask for just the latest completed todo
+  // step at FULL verbosity, then discard all fields except its checklist.
+  private async checklist(id: string, state: Session, server: Backend, view: RecordView, indices?: number[]) {
+    const start = view.startIndex ?? 0;
+    for (let i = view.steps.length - 1; i >= start; --i) {
+      const step = view.steps[i];
+      const call = step?.metadata?.toolCall;
+      if (call?.name !== "update_steps" || !call.id || !step?.status?.endsWith("_DONE")) continue;
+      if ((indices && !indices.includes(i)) || isDeepStrictEqual(step, state.steps[i])) return;
+      try {
+        const actual = call.argumentsJson ? call : (await slice(server, id, view.track, i, i + 1,
+          AbortSignal.any([this.stop.signal, AbortSignal.timeout(1500)]), true))[0]?.metadata?.toolCall;
+        if (actual?.id !== call.id || actual.name !== call.name) return;
+        const args = JSON.parse(actual.argumentsJson);
+        if (!args?.steps) return;
+        return { steps: args.steps };
+      } catch { return; }
+    }
   }
 
   private resetBackfill(state: Session): AbortSignal {
@@ -474,7 +499,7 @@ export class NativeRuntime {
     // result after another edit, and retry transient errors on the next read.
     const starts: number[] = [];
     for (let i = startIndex; i <= lastEdit; i++) {
-      if (view.steps[i]?.userInput) starts.push(i);
+      if (hasPrompt(view.steps[i])) starts.push(i);
     }
     const pending = starts.slice(1).filter(i => (checked.get(i) ?? -1) < lastEdit);
     if (!pending.length) return;
@@ -520,8 +545,10 @@ export class NativeRuntime {
 
   private async load(id: string, replay: boolean, signal?: AbortSignal) {
     return this.withForeground(async () => {
-    const lease = await this.handoff.acquire(id, signal);
+    const lease = await this.handoff.acquire(id, signal, replay);
     const state = this.session(id);
+    state.reader?.close();
+    state.reader = lease.reader;
     try {
       const [catalog, allowedModes] = await Promise.all([
         models(lease.backend, signal),
@@ -531,7 +558,7 @@ export class NativeRuntime {
       let selected: string | undefined;
       for (let i = lease.view.steps.length - 1; i >= (lease.view.startIndex ?? 0); i--) {
         const step = lease.view.steps[i];
-        if (step?.userInput) {
+        if (step && hasPrompt(step)) {
           selected = step.userInput.userConfig?.plannerConfig?.planModel;
           break;
         }
@@ -568,8 +595,10 @@ export class NativeRuntime {
 
   async earlier(id: string, window: HistoryWindow, before: number, limit: number, signal?: AbortSignal) {
     if (!Number.isSafeInteger(before) || before <= 0 || before > window.start) return { turns: [], has_more: false };
-    return this.withForeground(() => this.handoff.inspect(async server =>
-      historyPage(server, id, window.track, before, limit, this.media, signal)));
+    const reader = this.sessions.get(id)?.reader;
+    return this.withForeground(() => this.handoff.inspect(server =>
+      historyPage(server, id, window.track, before, limit, this.media, signal,
+        reader?.server.id === server.id ? reader : undefined)));
   }
 
   async remove(id: string, signal?: AbortSignal, onlyEmpty = false) {
@@ -599,6 +628,7 @@ export class NativeRuntime {
 
   private async revert(id: string, state: Session, turns: Turn[], target: string, files: boolean, signal?: AbortSignal) {
     state.watching?.abort();
+    state.reader?.close();
     const lease = await this.handoff.acquire(id, signal);
     try {
       if (lease.backend.supportsRevert === false) throw new AapError("unsupported_capability", "Update the Antigravity Sidecar before rewinding");
@@ -653,7 +683,8 @@ export class NativeRuntime {
     if (!state || state.editing || state.active || state.reserved || state.watching || !this.handoff.canObserveDesktop(id)) return;
     return state.refreshing ??= (async () => {
       const current = await this.handoff.current();
-      if (current?.kind !== "desktop" || state.active || state.reserved) return;
+      if (current?.kind !== "desktop" || state.active || state.reserved ||
+          (state.reader?.server.id === current.id && !state.reader.closed)) return;
       const lease = await this.handoff.acquire(id, signal);
       try {
         if (state.active || state.reserved || !changed(state, lease.view)) return;
@@ -674,6 +705,7 @@ export class NativeRuntime {
     if (state.refreshing) await state.refreshing;
     if (state.editing || state.active || state.reserved || state.wasRunning) throw new AapError("busy", "Antigravity is processing this conversation");
     state.watching?.abort();
+    state.reader?.close();
     const lease = await this.handoff.acquire(id, signal);
     if (!lease.view.idle || state.editing || state.active || state.reserved) {
       lease.release(lease.view);
@@ -815,6 +847,10 @@ export class NativeRuntime {
     void (async () => {
       const server = await this.handoff.current();
       if (!server || ctrl.signal.aborted || state.active || state.reserved) return;
+      if (state.reader && !state.reader.closed && state.reader.server.id === server.id) {
+        await state.reader.observe(ctrl.signal, this.receive(id, state));
+        if (ctrl.signal.aborted || state.active || state.reserved) return;
+      }
       const initial = await this.handoff.acquire(id, ctrl.signal);
       let current = initial.view;
       initial.release(current);

@@ -1,3 +1,4 @@
+import { StepWindow } from "./window.js";
 import { AapError } from "@anywhere-labs/aap";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -144,13 +145,31 @@ async function readTailSteps(
   return readTailFromStream(backend, id, track, totalSteps, initialOffset, signal);
 }
 
-export async function readView(backend: Backend, id: string, signal?: AbortSignal): Promise<RecordView> {
+export async function readView(backend: Backend, id: string, signal?: AbortSignal,
+  anchor?: number, keep?: (window: StepWindow) => void): Promise<RecordView> {
   const meta = await backend.call("GetConversationMetadata", { conversationId: id }, signal);
   const track = meta.trajectoryId;
   const project = meta.metadata?.projectId;
   const metaTotal = Number(meta.numSteps ?? 0);
   if (!track) {
     throw new AapError("busy", "Cannot verify the Antigravity trajectory");
+  }
+
+  // Native connections advertise support for moving a subscription. Older
+  // plugins still accept bounded streams, using a separate stream per page.
+  if (backend.supportsPageUpdate !== undefined && metaTotal > 0) {
+    const reader = new StepWindow(backend, id, track);
+    try {
+      const view = await reader.open(project, signal, anchor !== undefined && anchor < metaTotal ? anchor : undefined);
+      if (keep && view.idle) keep(reader);
+      else reader.close();
+      return view;
+    } catch (err) {
+      reader.close();
+      signal?.throwIfAborted();
+      if (err instanceof AapError) throw err;
+      // A host without a state stream can still provide trajectory RPCs.
+    }
   }
 
   // Huge trajectories (>4k steps) can blow past language_server's GetCascadeTrajectory
@@ -305,7 +324,7 @@ export class Handoff {
         conversationId: id, inactivityTimeoutSeconds: 5, stabilizationDurationSeconds: 1,
       });
       if (wait.timedOut) return false;
-      const view = await readView(server, id);
+      const view = await readView(server, id, undefined, state.saved.start);
       if (!view.idle || !isDeepStrictEqual(state.saved, fingerprint(view))) return false;
     }
     await server.close();
@@ -366,18 +385,24 @@ export class Handoff {
   }
 
   /** A lease pins active output, approvals and cancellation to the original process. */
-  acquire(id: string, signal?: AbortSignal) {
+  acquire(id: string, signal?: AbortSignal, openHistory = false) {
     return this.exclusive(async () => {
       const previous = this.sessions.get(id);
       const backend = await this.select(id);
       this.schedule();
-      const view = await readView(backend, id, signal);
+      // Keep the originally projected user boundary stable across appends,
+      // resumption, and writer changes. A fresh load starts a new AAP epoch.
+      const checkOwner = previous && previous.backend.id !== backend.id;
+      const anchor = !openHistory || checkOwner ? previous?.saved.start : undefined;
+      let reader: StepWindow | undefined;
+      const view = await readView(backend, id, signal, anchor, openHistory ? stream => { reader = stream; } : undefined);
       const saved = fingerprint(view);
       if (previous && previous.backend.id !== backend.id) {
         // A new Sidecar can observe the same live desktop. A different writer
         // may take over only after the previous backend confirmed idle.
         const reconnect = previous.backend.kind === "desktop" && backend.kind === "desktop";
         if ((!reconnect && !previous.saved.idle) || !extendsHistory(previous.saved, saved)) {
+          reader?.close();
           throw new AapError("busy", "Antigravity histories disagree. Check the original conversation before sending.");
         }
       }
@@ -390,7 +415,7 @@ export class Handoff {
         if (held) state.saved = fingerprint(last);
       };
       return {
-        backend, view, observe,
+        backend, view, observe, reader,
         release: (last?: RecordView) => {
           if (!held) return;
           if (last && state.busy === 1) observe(last);

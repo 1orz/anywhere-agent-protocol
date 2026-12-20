@@ -1,14 +1,16 @@
 # `@anywhere-labs/aap-adapter-agy`
 
-通过原生 Connect RPC 把 Antigravity 接入 Anywhere Agent Protocol。需要 Node.js 22.5 或更新版本以及已登录的 Antigravity。适配器保留本地历史索引、标题、队列、审批和文档槽位，默认使用原生连接。如需使用原有 ACP 接口，可传入 `transport: "acp"`，或使用命令行选项 `--transport acp`。改回 `native` 后重启适配器即可恢复原生连接。
+通过原生 Connect RPC 把 Antigravity 接入 Anywhere Agent Protocol。需要 Node.js 22.5 或更新版本以及已登录的 Antigravity。适配器默认使用原生连接，通过 Antigravity 获取会话列表、历史消息、队列和审批。如需使用原有 ACP 接口，可传入 `transport: "acp"`，或使用命令行选项 `--transport acp`。改回 `native` 后重启适配器即可恢复原生连接。
 
 ## 打开长对话
 
-首次订阅长对话时，适配器会尝试从本机当前分支读取最近三轮的正文和附件。预览期间只能查看。等后台就绪后，客户端会收到新的快照，可以继续发送消息、查看工具结果和翻阅历史。本机数据不可用或格式不兼容时，直接等待后台加载。
+原生模式先显示最近的完整轮次。向上翻阅时，适配器再向 Antigravity 请求更早的记录。适配器不会打开 Antigravity 的对话数据库或摘要数据库，也不会另存一份对话历史。
 
-- `watchSession` 的预览标记为 `loading`。收到 `ready` 快照时，用新的 `epoch` 替换预览。直接调用 `getSnapshot` 仍等待后台完成加载。
-- 为减少首屏等待，订阅快照会按完整轮次控制大小，至少保留请求范围内的最新一轮。单轮包含大量文件改动时仍可能超过 1 MiB。请根据 `has_more` 和最早一轮的 `seq` 继续向前翻页。
-- 原生模式下，较早的历史按需读取。翻页不会重复发起审批或更改当前任务清单。超出后台当前加载范围的历史仅供查看，分叉、回退和文件差异仍使用当前加载范围内的记录。
+- 首次打开时，`StreamAgentStateUpdates` 请求最后 50 个步骤。每条提问、回复和工具调用都可能占一个步骤。如果最近一轮超过 50 步，适配器会按需补到提问的位置。发布的首个快照已可使用。
+- Sidecar 0.1.7 起支持 `RequestAgentStatePageUpdate`。向前翻阅时可以复用订阅。翻到更早的历史时，适配器单独移动历史范围，让当前会话继续接收新消息。旧版插件可分次请求指定的范围。
+- 订阅快照按完整轮次控制大小，至少保留请求范围内的最新一轮。单轮包含大量文件改动时仍可能超过 1 MiB。请根据 `has_more` 和最早一轮的 `seq` 继续向前翻页。较早的历史仅供查看，翻页不会重复发起审批或更改当前任务清单。
+- ACP 模式通过 `session/list` 和 `session/load` 获取历史，需要等待官方回放完成。显示的附件和错误详情取决于 ACP 返回的内容。
+- 适配器仍会按文件名和修改时间识别本机目录，读取标题、设置和工作文档。后台不可用时，可用已有的 `transcript.jsonl` 查看部分记录，分叉或回退后的记录可能不完整。删除会话请使用 `deleteSession`，已弃用的 `deleteIdleConversationFiles` 会返回 `unsupported_capability`。
 
 ## 启动
 

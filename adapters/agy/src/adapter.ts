@@ -4683,6 +4683,11 @@ export class AgyAgentAdapter implements AapHandler {
         st.historyWindow = { start: params.start, track: params.track };
         return;
       }
+      if (method === "native/checklist") {
+        const entries = parseAgyUpdateStepsInput(params.args);
+        if (entries) this.upsertTodosChecklist(st, entries, { silent: st.replaying });
+        return;
+      }
       if (method === "native/queue" && Array.isArray(params.queued)) {
         const local = this.engine.getQueued(st.sessionId).filter(q => !q.id.startsWith("native:"));
         this.engine.setQueued(st.sessionId, [...params.queued, ...local]);

@@ -33,11 +33,11 @@ export async function* followSteps(server: Backend, id: string, initial: RecordV
         conversationId: id,
         subscriberId: randomUUID(),
         trajectoryVerbosity: "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI",
-        ...(startIndex > 0
+        ...(view.startIndex !== undefined
           ? {
-              initialStepsPageBounds: { startIndex, endIndexExclusive: Math.max(view.steps.length, startIndex) + 1000 },
-              initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
-              initialExecutorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
+              initialStepsPageBounds: { startIndex },
+              initialGeneratorMetadatasPageBounds: { startIndex: -1 },
+              initialExecutorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 0 },
             }
           : {}),
       };
@@ -65,7 +65,7 @@ export async function* followSteps(server: Backend, id: string, initial: RecordV
     await wait(delay, undefined, { signal });
     delay = Math.min(5000, delay * 2);
     try {
-      view = await readView(server, id, signal);
+      view = await readView(server, id, signal, initial.startIndex);
       if (view.track !== initial.track) throw Error("Antigravity history changed");
       failures = 0;
       yield { view, indices: undefined };

@@ -40,7 +40,7 @@ yarn test
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 适配器 |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code 适配器，通过 Claude Agent SDK 驱动 |
 | `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex 适配器，通过 `codex app-server` JSON-RPC 驱动 |
-| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity 适配器，通过原生 Connect RPC 和 Sidecar 驱动并读取本地数据目录，支持查看计划、控制子代理、分叉和回退 |
+| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity 适配器，通过原生 Connect RPC 和 Sidecar 按需加载对话，支持查看计划、控制子代理、分叉和回退 |
 | `@anywhere-labs/aap-adapter-pi` | [`adapters/pi/`](adapters/pi/README.md) | Pi 适配器，通过 `pi --mode rpc` 与本地 JSONL 树直读驱动，支持权限/计划模式与 Project Trust |
 
 ---

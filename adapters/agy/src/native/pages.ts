@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { AapError, type Snapshot, type Turn } from "@anywhere-labs/aap";
+import { hasPrompt } from "./history.js";
+import { slice, type StepWindow } from "./window.js";
+import { type Snapshot, type Turn } from "@anywhere-labs/aap";
 import { agyBlockToAapPart, mergeAgyToolCallIntoItem } from "../mapper.js";
 import type { AgyToolCall } from "../types.js";
 import type { Backend, Payload } from "./connect.js";
@@ -12,54 +13,25 @@ export interface HistoryWindow {
 }
 
 const pageSize = 768;
-const changed = () => new AapError("busy", "Antigravity history changed. Reload the conversation.");
-
-/** The unary Steps RPC accepts only an offset. Stream just the requested range,
- * validate each index and release the subscription as soon as the page arrives. */
-async function slice(server: Backend, id: string, track: string, start: number, end: number, signal?: AbortSignal) {
-  const stop = new AbortController();
-  const timeout = AbortSignal.timeout(8000);
-  const combined = AbortSignal.any(signal ? [stop.signal, timeout, signal] : [stop.signal, timeout]);
-  try {
-    for await (const { update } of server.stream("StreamAgentStateUpdates", {
-      conversationId: id, subscriberId: randomUUID(), trajectoryVerbosity: "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI",
-      initialStepsPageBounds: { startIndex: start, endIndexExclusive: end },
-      initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
-      initialExecutorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
-    }, combined)) {
-      if (!update) continue;
-      if (update.conversationId !== id || update.trajectoryId !== track) throw changed();
-      const patch = update.mainTrajectoryUpdate?.stepsUpdate;
-      if (!patch) continue;
-      const steps: Payload[] = patch.steps ?? [];
-      const indices: number[] = patch.indices ?? [];
-      if (!Number.isSafeInteger(patch.totalLength) || patch.totalLength < end || steps.length !== end - start || indices.length !== steps.length ||
-          indices.some((idx, i) => idx !== start + i)) throw changed();
-      return steps;
-    }
-    throw changed();
-  } finally { stop.abort(); }
-}
-
 /** Keep the paging cursor independent of the mutable live projection. Older
  * pages cannot change the current checklist, usage, pending approvals or turn. */
 export async function historyPage(server: Backend, id: string, track: string, before: number, maxTurns: number,
-  media: MediaCache, signal?: AbortSignal) {
+  media: MediaCache, signal?: AbortSignal, reader?: StepWindow) {
   let start = before;
   const steps: Payload[] = new Array(before);
   let users = 0;
   while (start > 0 && !users) {
-    const offset = Math.max(0, start - pageSize);
-    const batch = await slice(server, id, track, offset, start, signal);
+    const offset = reader?.previous(start, maxTurns) ?? Math.max(0, start - pageSize);
+    const batch = reader ? await reader.read(offset, start, signal) : await slice(server, id, track, offset, start, signal);
     for (let i = batch.length - 1; i >= 0; i--) {
       const step = batch[i]!;
       steps[offset + i] = step;
-      if (step.userInput && ++users >= maxTurns) break;
+      if (hasPrompt(step) && ++users >= maxTurns) break;
     }
     start = offset;
   }
   let first = start;
-  while (first < steps.length && !steps[first]?.userInput) first++;
+  while (first < steps.length && !hasPrompt(steps[first])) first++;
   if (first === steps.length) return { turns: [], has_more: false };
   const turns: Turn[] = [];
   let turn: Turn | undefined;

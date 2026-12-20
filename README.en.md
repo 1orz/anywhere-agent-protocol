@@ -40,7 +40,7 @@ Packages:
 | `@anywhere-labs/aap-adapter-acp` | [`adapters/acp/`](adapters/acp/README.md) | ACP v2 / v1 adapter |
 | `@anywhere-labs/aap-adapter-claude` | [`adapters/claude/`](adapters/claude/README.md) | Claude Code adapter, driven through the Claude Agent SDK |
 | `@anywhere-labs/aap-adapter-codex` | [`adapters/codex/`](adapters/codex/README.md) | Codex adapter, driven through the `codex app-server` JSON-RPC protocol |
-| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity adapter, using native Connect RPC, Sidecar, interactive questions, slash commands and local history, with plans, subagent controls, branching and rewind |
+| `@anywhere-labs/aap-adapter-agy` | [`adapters/agy/`](adapters/agy/README.md) | Antigravity adapter, using native Connect RPC and Sidecar for on-demand history, interactive questions and slash commands, with plans, subagent controls, branching and rewind |
 | `@anywhere-labs/aap-adapter-pi` | [`adapters/pi/`](adapters/pi/README.md) | Pi adapter, driven through `pi --mode rpc` plus zero-process JSONL session trees, permission/plan modes, and Project Trust |
 
 ---

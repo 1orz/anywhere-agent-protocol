@@ -1647,3 +1647,222 @@ test("Connect frame decoder accepts fragmented headers and large bodies, and rej
   assert.deepEqual(result, [payload]);
   await assert.rejects(decode((async function* () { yield data.subarray(0, 12); })()).next(), /interrupted/);
 });
+
+test("a long last turn expands the same desktop subscription, then pages backwards without replaying a cleared prompt", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const backend: Backend = first;
+    Object.assign(first, { supportsPageUpdate: true });
+    const steps = [prompt, response, { ...prompt, userInput: {}, status: "CORTEX_STEP_STATUS_CLEARED" },
+      prompt, ...Array(79).fill(response)] as Payload[];
+    const requests: Payload[] = [];
+    const moves: number[] = [];
+    const waiting: Payload[] = [];
+    let wake: (() => void) | undefined;
+    let closed = 0;
+    const frame = (start: number, end: number, initial = false) => ({ update: {
+      conversationId: "first", trajectoryId: first.track, fullyIdle: true, status: "CASCADE_RUN_STATUS_IDLE",
+      ...(initial ? { turnsUpdate: { turns: [{}, { startStepIndex: 2 }, { startStepIndex: 3 }] } } : {}),
+      mainTrajectoryUpdate: { stepsUpdate: { totalLength: steps.length,
+        pageBounds: { startIndex: initial ? -50 : start }, steps: steps.slice(start, end),
+        indices: steps.slice(start, end).map((_, idx) => start + idx) } },
+    } });
+    let from = steps.length - 50;
+    backend.stream = async function* (method, body, signal) {
+      assert.equal(method, "StreamAgentStateUpdates");
+      requests.push(body);
+      try {
+        yield frame(from, steps.length, true);
+        while (!signal.aborted) {
+          if (!waiting.length) await new Promise<void>(resolve => {
+            wake = resolve;
+            signal.addEventListener("abort", resolve.bind(undefined, undefined), { once: true });
+          });
+          if (!signal.aborted) yield waiting.shift()!;
+        }
+      } finally { closed++; }
+    };
+    const call = first.call.bind(first);
+    first.call = async (method, body = {}) => {
+      if (method === "GetConversationMetadata") return { ...await call(method, body), numSteps: steps.length };
+      if (method === "RequestAgentStatePageUpdate") {
+        assert.equal(body.conversationId, "first");
+        assert.equal(body.subscriberId, requests[0]?.subscriberId);
+        const next = body.stepPageBounds.startIndex;
+        moves.push(next);
+        waiting.push(frame(next, from));
+        from = next;
+        wake?.();
+        return {};
+      }
+      return call(method, body);
+    };
+    first.calls.length = 0;
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const it = adapter.watchSession(sid, {})[Symbol.asyncIterator]();
+    try {
+      const { snapshot } = (await it.next()).value;
+      assert.equal(snapshot.load.state, "ready");
+      assert.deepEqual(requests[0]?.initialStepsPageBounds, { startIndex: -50 });
+      assert.deepEqual(requests[0]?.initialGeneratorMetadatasPageBounds, { startIndex: -1 });
+      assert.deepEqual(requests[0]?.initialExecutorMetadatasPageBounds, { startIndex: 0, endIndexExclusive: 0 });
+      assert.equal(snapshot.turns.length, 1);
+      assert.equal(snapshot.turns[0].seq, 4);
+      assert.equal(snapshot.turns[0].items[0].stable_id, "trajectory:3");
+      const page = await adapter.getTimeline({ ...sid, max_turns: 1, before_turn_seq: 4, epoch: snapshot.epoch }, {});
+      assert.deepEqual(page.turns.map(t => t.seq), [1]);
+      assert.equal(page.has_more, false);
+      assert.equal(requests.length, 1);
+      assert.deepEqual(moves, [3, 2, 0]);
+      assert.equal(first.calls.includes("GetCascadeTrajectory"), false);
+      assert.equal(first.calls.includes("GetCascadeTrajectorySteps"), false);
+      assert.equal((await adapter.getSnapshot(sid, {})).turns.length, 1);
+    } finally { await it.return?.(); }
+    await wait(5);
+    assert.equal(closed, 1);
+  });
+});
+
+test("an older Sidecar uses an exact independent page and rejects a mismatching trajectory", async () => {
+  const { StepWindow } = await import("../src/native/window.js");
+  const backend: Backend = Object.assign(new FakeBackend("desktop"), { supportsPageUpdate: false });
+  const requests: Payload[] = [];
+  let wrong = false;
+  backend.stream = async function* (_, body, signal) {
+    const bounds = body.initialStepsPageBounds;
+    requests.push(bounds);
+    const start = Math.max(0, bounds.startIndex < 0 ? 60 + bounds.startIndex : bounds.startIndex);
+    const items = Array.from({ length: (bounds.endIndexExclusive ?? 60) - start }, (_, i) => i % 2 ? response : prompt);
+    yield { update: { conversationId: "id", trajectoryId: wrong ? "stale" : "track", fullyIdle: true,
+      mainTrajectoryUpdate: { stepsUpdate: { totalLength: 60, indices: items.map((_, i) => i + start), steps: items } } } };
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const reader = new StepWindow(backend, "id", "track");
+  try {
+    const view = await reader.open("project");
+    assert.equal(view.startIndex, 10);
+    assert.equal((await reader.read(6, 10)).length, 4);
+    assert.deepEqual(requests[1], { startIndex: 6, endIndexExclusive: 10 });
+    wrong = true;
+    await assert.rejects(reader.read(4, 6), /history changed/);
+  } finally { reader.close(); }
+});
+
+test("a missing PROD_UI checklist uses only the matching completed step and never projects private tool metadata", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const toolCall = { name: "update_steps", id: "check" };
+    const tool = { type: "CORTEX_STEP_TYPE_GENERIC", status: done, metadata: { toolCall },
+      generic: { result: { stepRenderInfo: { hidden: true } } } };
+    first.steps = [prompt, tool, response];
+    const requests: Payload[] = [];
+    let foreign = false;
+    const server: Backend = first;
+    server.stream = async function* (_, req) {
+      requests.push(req);
+      const full = { ...tool, metadata: { toolCall: { ...toolCall, id: foreign ? "different" : toolCall.id,
+        argumentsJson: JSON.stringify({ steps: [{ title: "Review", status: "done" }] }), thinkingSignature: "private" } } };
+      yield { update: { conversationId: "first", trajectoryId: first.track,
+        mainTrajectoryUpdate: { stepsUpdate: { totalLength: 3, indices: [1], steps: [full] } } } };
+    };
+    const sid = { session_id: "first" };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    assert.deepEqual(requests[0]?.initialStepsPageBounds, { startIndex: 1, endIndexExclusive: 2 });
+    assert.equal(requests[0]?.trajectoryVerbosity, "CLIENT_TRAJECTORY_VERBOSITY_FULL");
+    const snapshot = await adapter.getSnapshot(sid, {});
+    assert.ok(snapshot.slots.some(s => s.id === "todos"));
+    assert.doesNotMatch(JSON.stringify(snapshot), /private/);
+    assert.deepEqual(snapshot.turns[0]?.items.map(i => i.type), ["user", "message"]);
+    foreign = true;
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    assert.ok(!(await adapter.getSnapshot(sid, {})).slots.some(s => s.id === "todos"));
+  });
+});
+
+test("deep scrolling slides a separate bounded range, reuses overlap and releases both streams", async () => {
+  const { StepWindow } = await import("../src/native/window.js");
+  const backend: Backend = Object.assign(new FakeBackend("desktop"), { supportsPageUpdate: true });
+  const ranges: Payload[] = [];
+  const closed: string[] = [];
+  const frame = (start: number, end: number) => ({
+    update: { conversationId: "test", trajectoryId: "track", fullyIdle: true, mainTrajectoryUpdate: {
+      stepsUpdate: { totalLength: 5000,
+        indices: Array.from({ length: end - start }, (_, i) => start + i),
+        steps: Array.from({ length: end - start }, (_, i) => ({ ...prompt, index: start + i })),
+      },
+    } },
+  });
+  let next!: Payload;
+  backend.stream = async function* (_, body, signal) {
+    ranges.push(body);
+    try {
+      const bounds = body.initialStepsPageBounds;
+      if (bounds.startIndex === -50) {
+        yield frame(4950, 5000);
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      } else {
+        yield frame(bounds.startIndex, bounds.endIndexExclusive);
+        yield frame(next.startIndex, next.endIndexExclusive);
+      }
+    } finally { closed.push(body.subscriberId); }
+  };
+  backend.call = async (method, body = {}) => {
+    assert.equal(method, "RequestAgentStatePageUpdate");
+    assert.equal(body.subscriberId, ranges[1]?.subscriberId);
+    next = body.stepPageBounds;
+    return {};
+  };
+  const reader = new StepWindow(backend, "test", "track");
+  try {
+    await reader.open("project");
+    await reader.read(1200, 1400);
+    const earlier = await reader.read(1100, 1205);
+    assert.deepEqual(next, { startIndex: 1100, endIndexExclusive: 1200 });
+    assert.deepEqual(earlier.map(s => s.index), Array.from({ length: 105 }, (_, i) => 1100 + i));
+    assert.equal(ranges.length, 2);
+  } finally { reader.close(); }
+  await wait(5);
+  assert.equal(new Set(closed).size, 2);
+});
+
+test("an idle window wakes on an external append without treating older pages as live messages", async () => {
+  const { StepWindow } = await import("../src/native/window.js");
+  const backend: Backend = new FakeBackend("desktop");
+  let append!: () => void;
+  const gate = new Promise<void>(resolve => { append = resolve; });
+  backend.stream = async function* () {
+    const frame = (index: number, status: string) => ({ update: {
+      conversationId: "first", trajectoryId: "track", status,
+      mainTrajectoryUpdate: { stepsUpdate: { totalLength: index + 1, indices: [index], steps: [prompt] } },
+    } });
+    yield frame(0, "CASCADE_RUN_STATUS_IDLE");
+    await gate;
+    yield frame(1, "CASCADE_RUN_STATUS_RUNNING");
+  };
+  const reader = new StepWindow(backend, "first", "track");
+  const initial = await reader.open("p");
+  const observed = reader.observe(AbortSignal.timeout(1000), () => {});
+  append();
+  await observed;
+  assert.ok(reader.closed);
+  assert.ok(initial.idle);
+  assert.equal(initial.steps.length, 1);
+});
+
+test("native list and child routing come from the agent with an empty local profile", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "aap-no-store-"));
+  const server = new FakeBackend("managed");
+  const call = server.call.bind(server);
+  server.call = async (method, body) => method === "GetAllCascadeTrajectories" ? {
+    trajectorySummaries: {
+      parent: { summary: "Parent", stepCount: 2 },
+      child: { summary: "Child", trajectoryMetadata: { rootConversationId: "parent" }, stepCount: 1 },
+      archived: { summary: "Archived", annotations: { archived: true }, stepCount: 3 },
+    },
+  } : call(method, body);
+  const adapter = await AgyAgentAdapter.connect({ geminiDir: directory, primaryAppDataDir: "antigravity",
+    native: { managed: async () => server, desktop: async () => undefined, desktopRunning: async () => false } });
+  t.after(async () => { await adapter.close(); await rm(directory, { recursive: true, force: true }); });
+  const list = await adapter.getSessions({}, {});
+  assert.deepEqual(list.sessions.map(s => [s.id, s.title]), [["parent", "Parent"]]);
+  assert.equal(adapter["subagentParentMap"].get("child"), "parent");
+});
