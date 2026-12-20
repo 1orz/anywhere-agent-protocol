@@ -2204,3 +2204,18 @@ describe("Antigravity active-branch history", () => {
     } finally { await it.return?.(); }
   });
 });
+
+it("offline transcript replay preserves image-only prompts, failed commands and exit codes", async () => {
+  const { parseTranscriptJsonl } = await import("../src/store.js");
+  const { pathToFileURL } = await import("node:url");
+  const file = path.join(os.tmpdir(), "test image.png");
+  const { turns } = parseTranscriptJsonl([
+    { step_index: 0, type: "USER_INPUT", media: [{ mime_type: "image/png", uri: pathToFileURL(file).href }] },
+    { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "false" } }] },
+    { step_index: 2, type: "GENERIC", status: "ERROR", exit_code: 1, error: "failed", content: "out" },
+  ].map(row => JSON.stringify(row)).join("\n"));
+  const [user, command] = turns[0]!.items;
+  assert.ok(user?.type === "user" && user.parts[0]?.type === "attachment" && user.parts[0].path === file);
+  assert.ok(command?.type === "tool" && command.status === "failed");
+  assert.deepEqual(command.output, { output: "out", exit_code: 1, error: "failed" });
+});

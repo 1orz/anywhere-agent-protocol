@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   AapError,
+  type ContentPart,
   type SlotSummary,
   type TimelineItem,
   type ToolItem,
@@ -844,6 +845,8 @@ interface TranscriptStep {
   response?: string;
   error?: string;
   tool_calls?: TranscriptToolCall[];
+  media?: Array<{ mime_type?: string; uri?: string }>;
+  exit_code?: number;
 }
 
 export interface DiscoveredSubagentRef {
@@ -909,6 +912,20 @@ export function cleanUserRequestWrapper(raw: string): string {
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gu, "")
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gu, "")
     .trim();
+}
+
+function transcriptMedia(step: TranscriptStep): ContentPart[] {
+  const parts: ContentPart[] = [];
+  if (Array.isArray(step.media)) for (const media of step.media) {
+    if (typeof media?.uri !== "string") continue;
+    try {
+      const file = media.uri.startsWith("file:") ? fileURLToPath(media.uri) : media.uri;
+      if (path.isAbsolute(file)) parts.push({
+        type: "attachment", path: file, ...(typeof media.mime_type === "string" ? { media_type: media.mime_type } : {}),
+      });
+    } catch { /* Skip only the malformed reference. */ }
+  }
+  return parts;
 }
 
 function unquoteArg(val: unknown): string | undefined {
@@ -996,13 +1013,15 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
 
     if (step.type === "USER_INPUT") {
       const text = cleanUserRequestWrapper(typeof step.content === "string" ? step.content : "");
-      if (!text) continue;
+      const parts = transcriptMedia(step);
+      if (text) parts.unshift({ type: "text", text });
+      if (!parts.length) continue;
       // Antigravity appends a second USER_INPUT line with the same `step_index` when a queued
       // prompt is edited in place. Update the active user turn instead of double-counting it.
       if (typeof step.step_index === "number" && lastUserStepIndex === step.step_index && currentTurn) {
         const firstUser = currentTurn.items.find((it) => it.type === "user");
         if (firstUser && firstUser.type === "user") {
-          firstUser.parts = [{ type: "text", text }];
+          firstUser.parts = parts;
         }
         for (let i = checkpoints.length - 1; i >= 0; i--) {
           const cp = checkpoints[i]!;
@@ -1048,7 +1067,7 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
             id: `u_${stepIdx}`,
             seq: 0,
             type: "user",
-            parts: [{ type: "text", text }],
+            parts,
           },
         ],
       };
@@ -1169,9 +1188,10 @@ export function parseTranscriptJsonl(rawJsonl: string, fallbackTimestamp = new D
     if (step.type === "GENERIC" && pendingTools.length > 0) {
       const pending = pendingTools.shift()!;
       const output = typeof step.content === "string" ? step.content : "";
-      if (output) {
-        pending.item.output = output;
-      }
+      if (step.status === "ERROR" || step.status === "CANCELED" || step.error) pending.item.status = "failed";
+      if (typeof step.exit_code === "number" && pending.item.kind === "execute") {
+        pending.item.output = { output, exit_code: step.exit_code, ...(step.error ? { error: step.error } : {}) };
+      } else if (output || step.error) pending.item.output = step.error || output;
       if (pending.isSubagent) {
         const childId = extractSubagentIdFromOutput(output);
         if (childId && !seenSubagents.has(childId)) {
@@ -1432,7 +1452,7 @@ export function parseTranscriptMetadataJsonl(
 
     if (step.type === "USER_INPUT") {
       const text = cleanUserRequestWrapper(typeof step.content === "string" ? step.content : "");
-      if (!text) continue;
+      if (!text && !transcriptMedia(step).length) continue;
       if (typeof step.step_index === "number" && lastUserStepIndex === step.step_index) {
         for (let j = checkpoints.length - 1; j >= 0; j--) {
           const cp = checkpoints[j]!;

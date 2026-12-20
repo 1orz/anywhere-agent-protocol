@@ -1945,6 +1945,12 @@ export class AgyAgentAdapter implements AapHandler {
     this.upsertUserChunk(st, acc, slotId, nativeId, part, client);
   }
 
+  private indexNativeBoundary(st: ManagedSessionState, turnId: ID, nativeId: ID): void {
+    if (this.acp || st.lastNativeTurn === turnId) return;
+    if (st.lastNativeTurn) (st.nativeBoundaries ??= new Map()).set(nativeId, st.lastNativeTurn);
+    st.lastNativeTurn = turnId;
+  }
+
   /** Live sends already laid down the user bubble; drop the echoed `user_message_chunk`. */
   protected swallowLiveEcho(st: ManagedSessionState, nativeId: string | undefined, client?: string): boolean {
     const acc = st.activeTurn;
@@ -1965,10 +1971,7 @@ export class AgyAgentAdapter implements AapHandler {
       if (!item.stable_id) {
         this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, echoId));
         this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, stable_id: nativeId });
-        if (!this.acp && st.lastNativeTurn !== acc.turnId) {
-          if (st.lastNativeTurn) (st.nativeBoundaries ??= new Map()).set(nativeId, st.lastNativeTurn);
-          st.lastNativeTurn = acc.turnId;
-        }
+        this.indexNativeBoundary(st, acc.turnId, nativeId);
       }
     }
     return true;
@@ -2009,10 +2012,7 @@ export class AgyAgentAdapter implements AapHandler {
     part: ContentPart,
     client?: string,
   ): void {
-    if (!this.acp && !slotId && nativeId && st.lastNativeTurn !== acc.turnId) {
-      if (st.lastNativeTurn) (st.nativeBoundaries ??= new Map()).set(nativeId, st.lastNativeTurn);
-      st.lastNativeTurn = acc.turnId;
-    }
+    if (!slotId && nativeId) this.indexNativeBoundary(st, acc.turnId, nativeId);
     const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
     const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
     if (existing && existing.type === "user") {
