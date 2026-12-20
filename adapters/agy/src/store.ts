@@ -2,7 +2,6 @@ import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher 
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import * as path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -304,39 +303,6 @@ export async function writeAgySettingsPreset(
 
 // ── Summaries DB & Pre-Compact Backups ─────────────────────────────────────────────────────────────────────────
 
-function parseSqliteTimestamp(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith("0001-01-01")) return undefined;
-  // Convert Go sqlite format "2026-10-17 17:51:29.575522+00:00" to ISO-8601
-  const normalized = trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T");
-  const parsed = Date.parse(normalized);
-  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
-  return new Date(parsed).toISOString();
-}
-
-function parseFirstWorkspaceCwd(raw: unknown): string | undefined {
-  if (typeof raw !== "string" || !raw.trim()) return undefined;
-  try {
-    const arr = JSON.parse(raw) as unknown;
-    if (!Array.isArray(arr)) return undefined;
-    for (const item of arr) {
-      if (typeof item !== "string" || !item.trim()) continue;
-      if (item.startsWith("file://")) {
-        try {
-          return fileURLToPath(new URL(item));
-        } catch {
-          return item.slice("file://".length);
-        }
-      }
-      return item;
-    }
-  } catch {
-    // ignore malformed json
-  }
-  return undefined;
-}
-
 /**
  * Whether a conversation has history to replay: a transcript, an artifact or task logs under its brain dir.
  * Antigravity leaves summary rows behind for sessions it never used (a new-session slot it closed, a subagent), and
@@ -441,38 +407,6 @@ function hasPrecompactEntry(entries: readonly string[], sessionId: string): bool
   return entries.some((name) => name === sessionId || name.startsWith(prefix));
 }
 
-/**
- * Stable fallback time for a conversation whose summary row has no `last_modified_time` (a session that never ran a
- * turn): the mtime of its conversation file. Unlike `now`, it does not change between listings. The file can live in
- * another app data dir than the one the row names (summaries are copied between dirs, conversation files are not),
- * so every known dir is searched after the row's own.
- */
-function conversationFileMtime(
-  geminiDir: string,
-  appDataDirs: readonly string[],
-  sessionId: string,
-  knownFilePath?: string,
-): string | undefined {
-  if (knownFilePath) {
-    try {
-      return statSync(knownFilePath).mtime.toISOString();
-    } catch {
-      // fall through
-    }
-  }
-  for (const appDataDir of appDataDirs) {
-    for (const ext of ["db", "pb", "sqlite"] as const) {
-      try {
-        const stat = statSync(path.join(geminiDir, appDataDir, "conversations", `${sessionId}.${ext}`));
-        return stat.mtime.toISOString();
-      } catch {
-        // not this extension
-      }
-    }
-  }
-  return undefined;
-}
-
 export interface StoreIndexSnapshot {
   summaries: Map<string, AgyStoredSummary>;
   parentByChild: Map<string, string>;
@@ -484,155 +418,8 @@ interface DiskConversationFileInfo {
   filePath: string;
 }
 
-function readSingleDbSummaries(
-  geminiDir: string,
-  appDataDir: string,
-  out: StoreIndexSnapshot,
-  searchDirs: readonly string[],
-  diskFilesById: ReadonlyMap<string, DiskConversationFileInfo>,
-  precompactByDir: Map<string, string[]>,
-  ownerDbMatched: Set<string>,
-): void {
-  const dbPath = path.join(geminiDir, appDataDir, "conversation_summaries.db");
-  if (!existsSync(dbPath)) return;
-
-  const getPrecompactEntries = (dir: string): string[] => {
-    let entries = precompactByDir.get(dir);
-    if (!entries) {
-      entries = listPrecompactEntriesSync(geminiDir, dir);
-      precompactByDir.set(dir, entries);
-    }
-    return entries;
-  };
-
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    try {
-      const parentRows = db
-        .prepare("SELECT conversation_id, parent_id FROM conversation_parents")
-        .all() as Array<{ conversation_id?: unknown; parent_id?: unknown }>;
-      for (const row of parentRows) {
-        if (typeof row.conversation_id === "string" && typeof row.parent_id === "string" && row.parent_id) {
-          out.parentByChild.set(row.conversation_id, row.parent_id);
-          let set = out.childrenByParent.get(row.parent_id);
-          if (!set) {
-            set = new Set();
-            out.childrenByParent.set(row.parent_id, set);
-          }
-          set.add(row.conversation_id);
-        }
-      }
-    } catch {
-      // conversation_parents table may not exist in older schemas
-    }
-
-    const rows = db
-      .prepare(
-        `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
-                parent_conversation_id, nesting_depth, not_fully_idle, killed, app_data_dir
-         FROM conversation_summaries`,
-      )
-      .all() as Array<Record<string, unknown>>;
-
-    for (const row of rows) {
-      const sessionId = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
-      if (!sessionId) continue;
-
-      const rowAppDir =
-        typeof row.app_data_dir === "string" && row.app_data_dir.trim() ? row.app_data_dir.trim() : appDataDir;
-      const diskInfo = diskFilesById.get(sessionId);
-      // Antigravity Desktop syncs summaries from `antigravity-cli` into its own DB while stamping
-      // `app_data_dir = "antigravity"` on every row. The trajectory file on disk is the source of truth
-      // for which `agy acp` worker actually owns the conversation.
-      const effectiveAppDir = diskInfo?.dir ?? rowAppDir;
-      const isOwnerDb = diskInfo ? appDataDir === diskInfo.dir : rowAppDir === appDataDir;
-
-      const parentId =
-        typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim()
-          ? row.parent_conversation_id.trim()
-          : out.parentByChild.get(sessionId);
-
-      if (parentId) {
-        out.parentByChild.set(sessionId, parentId);
-        let set = out.childrenByParent.get(parentId);
-        if (!set) {
-          set = new Set();
-          out.childrenByParent.set(parentId, set);
-        }
-        set.add(sessionId);
-      }
-
-      const ann = readAnnotationSync(geminiDir, effectiveAppDir, sessionId);
-      const rawTitle = typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined;
-      const preview = typeof row.preview === "string" && row.preview.trim() ? row.preview.trim() : undefined;
-      const updatedAt =
-        parseSqliteTimestamp(row.last_modified_time) ??
-        conversationFileMtime(geminiDir, [effectiveAppDir, ...searchDirs], sessionId, diskInfo?.filePath);
-      const cwd = parseFirstWorkspaceCwd(row.workspace_uris);
-
-      const summary: AgyStoredSummary = {
-        sessionId,
-        appDataDir: effectiveAppDir,
-        title: ann?.title ?? rawTitle,
-        preview,
-        cwd,
-        updatedAt,
-        stepCount: typeof row.step_count === "number" ? row.step_count : 0,
-        ...(parentId ? { parentConversationId: parentId } : {}),
-        nestingDepth: typeof row.nesting_depth === "number" ? row.nesting_depth : parentId ? 1 : 0,
-        notFullyIdle: Boolean(row.not_fully_idle),
-        killed: Boolean(row.killed),
-        archived: ann?.archived === true,
-        hasPrecompactBackup: hasPrecompactEntry(getPrecompactEntries(effectiveAppDir), sessionId),
-      };
-
-      const existing = out.summaries.get(sessionId);
-      if (!existing) {
-        out.summaries.set(sessionId, summary);
-        if (isOwnerDb) ownerDbMatched.add(sessionId);
-      } else if (isOwnerDb && !ownerDbMatched.has(sessionId)) {
-        out.summaries.set(sessionId, {
-          ...summary,
-          title: summary.title ?? existing.title,
-          preview: summary.preview ?? existing.preview,
-          cwd: summary.cwd ?? existing.cwd,
-          updatedAt: summary.updatedAt ?? existing.updatedAt,
-        });
-        ownerDbMatched.add(sessionId);
-      } else if (!isOwnerDb && ownerDbMatched.has(sessionId)) {
-        // Do not let a cross-dir synced copy overwrite the owning DB's appDataDir, timestamp, or title.
-        const mergedTitle = existing.title ?? summary.title;
-        const mergedPreview = existing.preview ?? summary.preview;
-        const mergedCwd = existing.cwd ?? summary.cwd;
-        if (mergedTitle !== existing.title || mergedPreview !== existing.preview || mergedCwd !== existing.cwd) {
-          out.summaries.set(sessionId, {
-            ...existing,
-            title: mergedTitle,
-            preview: mergedPreview,
-            cwd: mergedCwd,
-          });
-        }
-      } else if (summary.updatedAt && (!existing.updatedAt || summary.updatedAt > existing.updatedAt)) {
-        out.summaries.set(sessionId, {
-          ...summary,
-          title: summary.title ?? existing.title,
-          preview: summary.preview ?? existing.preview,
-          cwd: summary.cwd ?? existing.cwd,
-        });
-      }
-    }
-  } catch {
-    // Graceful fallback if DB is temporarily busy or unavailable
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore close errors
-    }
-  }
-}
-
+/** File names, mtimes and annotation files only. Titles, turn counts, parent
+ * links and activity come from the agent. */
 export function readStoreIndex(
   geminiDir: string = path.join(os.homedir(), ".gemini"),
   appDataDirs: readonly string[] = [DEFAULT_PRIMARY_APP_DATA_DIR, DEFAULT_SECONDARY_APP_DATA_DIR],
@@ -663,18 +450,10 @@ export function readStoreIndex(
   }
 
   const precompactByDir = new Map<string, string[]>();
-  const ownerDbMatched = new Set<string>();
-  for (const dir of appDataDirs) {
-    readSingleDbSummaries(geminiDir, dir, index, appDataDirs, diskFilesById, precompactByDir, ownerDbMatched);
-  }
-
-  // Fallback discovery from conversations/ for conversations not yet indexed in SQLite
   for (const [sessionId, info] of diskFilesById) {
-    if (index.summaries.has(sessionId)) continue;
     try {
       const stat = statSync(info.filePath);
       const ann = readAnnotationSync(geminiDir, info.dir, sessionId);
-      const parentId = index.parentByChild.get(sessionId);
       let precompactEntries = precompactByDir.get(info.dir);
       if (!precompactEntries) {
         precompactEntries = listPrecompactEntriesSync(geminiDir, info.dir);
@@ -686,8 +465,7 @@ export function readStoreIndex(
         title: ann?.title,
         updatedAt: stat.mtime.toISOString(),
         stepCount: 0,
-        ...(parentId ? { parentConversationId: parentId } : {}),
-        nestingDepth: parentId ? 1 : 0,
+        nestingDepth: 0,
         notFullyIdle: false,
         killed: false,
         archived: ann?.archived === true,
@@ -699,59 +477,6 @@ export function readStoreIndex(
   }
 
   return index;
-}
-
-/**
- * Fast targeted lookup of child subagent conversation IDs for a single parent session, avoiding a
- * full `readStoreIndex()` scan of every conversation on disk during session hydration.
- */
-export function readChildConversationIdsSync(
-  geminiDir: string,
-  appDataDirs: readonly string[],
-  parentSessionId: string,
-): Set<string> {
-  const children = new Set<string>();
-  for (const dir of appDataDirs) {
-    const dbPath = path.join(geminiDir, dir, "conversation_summaries.db");
-    if (!existsSync(dbPath)) continue;
-    let db: DatabaseSync | null = null;
-    try {
-      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      try {
-        const rows = db
-          .prepare("SELECT conversation_id FROM conversation_parents WHERE parent_id = ?")
-          .all(parentSessionId) as Array<{ conversation_id?: unknown }>;
-        for (const row of rows) {
-          if (typeof row.conversation_id === "string" && row.conversation_id.trim()) {
-            children.add(row.conversation_id.trim());
-          }
-        }
-      } catch {
-        // conversation_parents table may not exist
-      }
-      try {
-        const rows = db
-          .prepare("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?")
-          .all(parentSessionId) as Array<{ conversation_id?: unknown }>;
-        for (const row of rows) {
-          if (typeof row.conversation_id === "string" && row.conversation_id.trim()) {
-            children.add(row.conversation_id.trim());
-          }
-        }
-      } catch {
-        // schema fallback
-      }
-    } catch {
-      // DB busy or unavailable
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // ignore close errors
-      }
-    }
-  }
-  return children;
 }
 
 export function inferSessionAppDataDir(
@@ -775,52 +500,15 @@ export function inferSessionAppDataDir(
   return undefined;
 }
 
+/** @deprecated Only the owning Antigravity process can check idleness and
+ * delete a conversation safely. Use adapter.deleteSession instead. */
 export async function deleteIdleConversationFiles(
-  geminiDir: string,
-  appDataDir: string,
-  sessionId: string,
-  childIds: readonly string[] = [],
+  _geminiDir: string,
+  _appDataDir: string,
+  _sessionId: string,
+  _childIds: readonly string[] = [],
 ): Promise<void> {
-  const index = readStoreIndex(geminiDir, [appDataDir]);
-  const subtree = [...childIds, sessionId];
-  for (const id of subtree) {
-    const summary = index.summaries.get(id);
-    if (summary?.notFullyIdle) {
-      throw new AapError("busy", `Conversation ${id} is currently active in Antigravity (${appDataDir})`, {
-        retryable: true,
-      });
-    }
-  }
-
-  const base = path.join(geminiDir, appDataDir);
-  let removedAny = false;
-  for (const id of subtree) {
-    for (const sub of ["conversations", "conversations_precompact"] as const) {
-      const folder = path.join(base, sub);
-      try {
-        const files = await fs.readdir(folder);
-        for (const name of files) {
-          if (name === id || name.startsWith(`${id}.`)) {
-            await fs.rm(path.join(folder, name), { force: true });
-            removedAny = true;
-          }
-        }
-      } catch {
-        // folder may not exist
-      }
-    }
-    const annFile = path.join(base, "annotations", `${id}.pbtxt`);
-    try {
-      await fs.rm(annFile, { force: true });
-      removedAny = true;
-    } catch {
-      // ignore
-    }
-  }
-
-  if (!removedAny && !index.summaries.has(sessionId)) {
-    throw new AapError("not_found", `Conversation not found: ${sessionId}`);
-  }
+  throw new AapError("unsupported_capability", "Delete the conversation through Antigravity");
 }
 
 // ── Transcript Fallback & Subagent Parser (`brain/<id>/.system_generated/logs/transcript.jsonl`) ───────────────

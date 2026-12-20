@@ -1,5 +1,4 @@
-// Bounded, length-delimited protobuf fields shared by PendingAgentMessage
-// and the local CortexStep projection. Never decode opaque payloads as JSON.
+// Bounded, length-delimited protobuf fields for PendingAgentMessage. Never decode opaque payloads as JSON.
 export function* byteFields(data: Buffer, field: number): Generator<Buffer> {
   let offset = 0;
   function uint() {

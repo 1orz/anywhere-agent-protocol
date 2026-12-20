@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AapError, type Turn } from "@anywhere-labs/aap";
+import { AapError, type Snapshot, type Turn } from "@anywhere-labs/aap";
 import { agyBlockToAapPart, mergeAgyToolCallIntoItem } from "../mapper.js";
 import type { AgyToolCall } from "../types.js";
 import type { Backend, Payload } from "./connect.js";
@@ -104,4 +104,19 @@ export async function historyPage(server: Backend, id: string, track: string, be
       }
     }, async () => ({}));
   return { turns, has_more: first > 0 };
+}
+
+/** Respect max_turns as an upper bound. Keep each turn intact, including
+ * its diffs. A single large last turn may exceed the soft byte budget. */
+export function boundWatchSnapshot(snapshot: Snapshot) {
+  let size = 0;
+  for (let i = snapshot.turns.length - 1; i >= 0; i--) {
+    size += Buffer.byteLength(JSON.stringify(snapshot.turns[i]));
+    if (size > 1024 * 1024) {
+      const start = Math.min(i + 1, snapshot.turns.length - 1);
+      if (start > 0) return { ...snapshot, turns: snapshot.turns.slice(start), has_more: true };
+      break;
+    }
+  }
+  return snapshot;
 }

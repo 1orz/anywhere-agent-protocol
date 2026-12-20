@@ -192,6 +192,7 @@ export interface AgySessionListEntry {
   archived?: boolean;
   stepCount?: number;
   isChild?: boolean;
+  parentConversationId?: string;
   sessionId: string;
   cwd?: string;
   title?: string | null;

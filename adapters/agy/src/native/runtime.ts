@@ -1,5 +1,4 @@
 import { historyPage, type HistoryWindow } from "./pages.js";
-import { checklistArguments } from "./local-history.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
 import { isAgyPermissionPreset, type AgyPermissionPreset } from "../store.js";
@@ -261,9 +260,8 @@ export class NativeRuntime {
   }
 
   private async list(signal?: AbortSignal) {
-    const backend = await this.handoff.current();
-    if (!backend) return { sessions: [] };
-    const { trajectorySummaries = {} } = await backend.call("GetAllCascadeTrajectories", {}, signal);
+    const { trajectorySummaries = {} } = await this.handoff.inspect(backend =>
+      backend.call("GetAllCascadeTrajectories", {}, signal));
     return { sessions: this.summaries(trajectorySummaries) };
   }
 
@@ -281,7 +279,8 @@ export class NativeRuntime {
         sessionId,
         nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset),
         title: row.annotations?.title || row.summary,
-        archived: !!row.annotations?.archived,
+        parentConversationId: row.parentConversationId || (rootId !== sessionId ? rootId : undefined),
+        archived: partial && row.annotations === undefined ? undefined : !!row.annotations?.archived,
         stepCount: typeof row.stepCount === "number" ? row.stepCount : 0,
         ...(isChild ? { isChild: true } : {}),
         cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
@@ -409,16 +408,6 @@ export class NativeRuntime {
 
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask, indices);
-    const checklists = new Map<number, string>();
-    const addChecklist = (i: number) => {
-      const step = view.steps[i];
-      const call = step?.metadata?.toolCall;
-      if (call?.name === "update_steps" && call.id && step?.status?.endsWith("_DONE")) checklists.set(i, call.id);
-    };
-    if (indices) indices.slice().sort((a, b) => b - a).forEach(addChecklist);
-    else for (let i = view.steps.length - 1; i >= startIndex; i--) addChecklist(i);
-    const todo = checklistArguments(this.options.geminiDir, this.options.appDataDir, id, view.track, checklists);
-    if (todo) this.emit("native/checklist", { sessionId: id, args: todo.args });
     state.wasRunning = !view.idle;
     const backfillSignal = (!indices && (olderDiffIndices.length || server.supportsRevert !== false))
       ? this.resetBackfill(state)
