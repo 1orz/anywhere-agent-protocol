@@ -26,7 +26,7 @@ import { desktopRunning, launch, serverPath, type NativeOptions } from "./server
 import { localFolder, message, models, projectFor, projectSteps, type Projection } from "./trajectory.js";
 import { toolDetails } from "./tools.js";
 
-const SYNC_DIFF_LIMIT = 16;
+const SYNC_DIFF_LIMIT = 4;
 const DIFF_CONCURRENCY = 8;
 const SYNC_CHECKPOINT_LIMIT = 4;
 
@@ -53,14 +53,6 @@ function parseTurnDiffEdits(diff: Payload | undefined): Payload[] {
     const path = localFolder(uri);
     return path ? [{ type: "diff", path, oldText: file.originalContents ?? "", newText: file.modifiedContents ?? "" }] : [];
   });
-}
-
-function turnStartFor(view: RecordView, index: number): number {
-  const minIndex = view.startIndex ?? 0;
-  for (let i = index; i >= minIndex; i--) {
-    if (view.steps[i]?.userInput) return i;
-  }
-  return minIndex;
 }
 
 type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
@@ -373,6 +365,8 @@ export class NativeRuntime {
     // GetTurnDiff aggregates a whole turn. Attach it once even when a model
     // uses several edit tools for the same file.
     const startIndex = view.startIndex ?? 0;
+    // Completed edits in the same replayed turn all return the same cumulative
+    // GetTurnDiff. A later live edit can still change it, so fetch that separately.
     const diffCandidates: number[] = [];
     if (indices) {
       for (const index of indices.slice().sort((a, b) => a - b)) {
@@ -382,25 +376,23 @@ export class NativeRuntime {
         }
       }
     } else {
+      let edited = false;
       for (let index = startIndex; index < view.steps.length; index++) {
         const step = view.steps[index];
-        if (step?.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
+        if (step?.userInput) edited = false;
+        if (!edited && step?.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
           diffCandidates.push(index);
+          edited = true;
         }
       }
     }
 
-    let syncDiffIndices = diffCandidates;
-    let olderDiffIndices: number[] = [];
-    if (!indices && diffCandidates.length > SYNC_DIFF_LIMIT) {
-      // Keep the entire turn containing the split boundary synchronous so per-turn
-      // diff deduplication stays exact for both sync and background batches.
-      const splitTurnStart = turnStartFor(view, diffCandidates[diffCandidates.length - SYNC_DIFF_LIMIT]!);
-      let splitPos = diffCandidates.findIndex(idx => idx >= splitTurnStart);
-      if (splitPos < 0) splitPos = diffCandidates.length - SYNC_DIFF_LIMIT;
-      syncDiffIndices = diffCandidates.slice(splitPos);
-      olderDiffIndices = diffCandidates.slice(0, splitPos);
-    }
+    // A windowed replay is already large. Publish the timeline before requesting
+    // any file contents or rollback previews, even when a single turn is huge.
+    const defer = !indices && startIndex > 0;
+    const split = indices ? 0 : defer ? diffCandidates.length : Math.max(0, diffCandidates.length - SYNC_DIFF_LIMIT);
+    const syncDiffIndices = diffCandidates.slice(split);
+    const olderDiffIndices = diffCandidates.slice(0, split);
 
     if (syncDiffIndices.length) {
       const fetched = await mapConcurrent(syncDiffIndices, DIFF_CONCURRENCY, async index => {
@@ -422,7 +414,7 @@ export class NativeRuntime {
     if (olderDiffIndices.length && backfillSignal) {
       void this.backfillDiffs(id, state, server, view, olderDiffIndices, backfillSignal);
     }
-    if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view, backfillSignal);
+    if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view, backfillSignal, defer);
     if (!indices || view.idle || indices.some(i => view.steps[i]?.invokeSubagent)) await this.children.update(id, server, view);
   }
 
@@ -445,43 +437,28 @@ export class NativeRuntime {
   ) {
     // Defer slightly so immediate follow-up foreground requests never contend with backfill.
     try { await wait(80, undefined, { signal }); } catch { return; }
-    // Group by turn and backfill newest turns first so scrolling up finds diffs ready.
-    const byTurn = new Map<number, number[]>();
-    for (const index of olderIndices) {
-      const start = turnStartFor(view, index);
-      let list = byTurn.get(start);
-      if (!list) { list = []; byTurn.set(start, list); }
-      list.push(index);
-    }
-    const turns = [...byTurn.values()].reverse();
-    for (const turnIndices of turns) {
+    for (const index of olderIndices.reverse()) {
       if (!await this.waitForForegroundIdle(signal)) return;
       if (signal.aborted || this.isClosed || server.exited || this.sessions.get(id) !== state) return;
-      const fetched = await mapConcurrent(turnIndices, 2, async index => {
-        if (signal.aborted) return [index, [] as Payload[]] as const;
-        const diff = await server.call(
-          "GetTurnDiff",
-          { conversationId: id, stepIndex: index },
-          AbortSignal.any([signal, AbortSignal.timeout(3000)]),
-        ).catch(() => undefined);
-        return [index, parseTurnDiffEdits(diff)] as const;
-      });
+      const diff = await server.call(
+        "GetTurnDiff",
+        { conversationId: id, stepIndex: index },
+        AbortSignal.any([signal, AbortSignal.timeout(3000)]),
+      ).catch(() => undefined);
       if (signal.aborted || this.isClosed || this.sessions.get(id) !== state) return;
-      for (const [index, edits] of fetched) {
-        const changes = this.recordEditDiffs(state, view, index, edits);
-        const step = view.steps[index];
-        if (!changes.length || !step) continue;
-        const toolCallId = view.track + ":" + index;
-        this.emit("native/tool_diff", {
-          sessionId: id,
-          toolCallId,
-          tool: { toolCallId, ...toolDetails(step, changes), status: "completed" },
-        });
-      }
+      const changes = this.recordEditDiffs(state, view, index, parseTurnDiffEdits(diff));
+      const step = view.steps[index];
+      if (!changes.length || !step) continue;
+      const toolCallId = view.track + ":" + index;
+      this.emit("native/tool_diff", {
+        sessionId: id,
+        toolCallId,
+        tool: { toolCallId, ...toolDetails(step, changes), status: "completed" },
+      });
     }
   }
 
-  private async checkpoints(id: string, state: Session, server: Backend, view: RecordView, bgSignal?: AbortSignal) {
+  private async checkpoints(id: string, state: Session, server: Backend, view: RecordView, bgSignal?: AbortSignal, defer = false) {
     if (state.previews?.backend !== server.id || state.previews.track !== view.track) {
       state.previews = { backend: server.id, track: view.track, checked: new Map() };
     }
@@ -517,9 +494,9 @@ export class NativeRuntime {
       }));
     };
 
-    const syncPending = pending.slice(-SYNC_CHECKPOINT_LIMIT);
-    const olderPending = pending.slice(0, -SYNC_CHECKPOINT_LIMIT);
-    await runBatch(syncPending);
+    const split = defer ? pending.length : Math.max(0, pending.length - SYNC_CHECKPOINT_LIMIT);
+    const olderPending = pending.slice(0, split);
+    if (split < pending.length) await runBatch(pending.slice(split));
 
     if (olderPending.length) {
       const signal = bgSignal ?? this.stop.signal;

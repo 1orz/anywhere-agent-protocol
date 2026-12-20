@@ -19,6 +19,7 @@ function genericKind(info: Payload): string {
 
 function genericDetails(step: Payload, data: Payload) {
   const info = data.result?.stepRenderInfo;
+  const name = step.metadata?.toolCall?.name ?? "generic";
   if (!info || typeof info !== "object") return undefined;
   const locations: Payload[] = [];
   const partTexts: string[] = [];
@@ -61,13 +62,13 @@ function genericDetails(step: Payload, data: Payload) {
       }
     : typeof info.markdown === "string"
       ? info.markdown
-      : data.result;
+      : blocks.find((b: Payload) => typeof b?.markdown === "string")?.markdown ?? data.result?.payload;
   return {
-    name: "generic",
-    kind: genericKind(info),
+    name,
+    kind: name === "write_file" ? "write" : genericKind(info),
     title,
     ...(locations.length ? { locations } : {}),
-    rawInput: terminal ? { command: terminal.command } : data,
+    rawInput: terminal ? { command: terminal.command, cwd: terminal.cwd } : data.args ?? data.result?.metadata,
     rawOutput: step.error ?? output,
   };
 }
@@ -89,11 +90,14 @@ export function toolDetails(step: Payload, diffs?: Payload[]) {
     case "generic":
       return genericDetails(step, data) ?? card("other", data.commandLine ?? data.absolutePathUri ?? name,
         data.output ?? data.result, at(data.absolutePathUri));
-    case "runCommand":
-      return card("execute", data.commandLine || data.proposedCommandLine || data.command,
-        { output: data.combinedOutput?.full ?? data.combinedOutputSnapshot?.full,
-          stdout: data.stdoutOutput?.full ?? data.stdout, stderr: data.stderrOutput?.full ?? data.stderr,
-          exitCode: data.exitCode, timedOut: data.timedOut }, at(data.cwd));
+    case "runCommand": {
+      const { combinedOutput, combinedOutputSnapshot, stdoutOutput, stdout, stderrOutput, stderr, exitCode, timedOut,
+        proposedCommandLine, ...input } = data;
+      const command = data.commandLine || proposedCommandLine || data.command;
+      return { ...card("execute", command, { output: combinedOutput?.full ?? combinedOutputSnapshot?.full,
+        stdout: stdoutOutput?.full ?? stdout, stderr: stderrOutput?.full ?? stderr, exitCode, timedOut }, at(data.cwd)),
+        rawInput: { ...input, commandLine: command } };
+    }
     case "sendCommandInput":
     case "commandStatus":
       return card("execute", data.commandId, data.combinedOutput?.full ?? data.output);
@@ -108,14 +112,30 @@ export function toolDetails(step: Payload, diffs?: Payload[]) {
     case "find":
     case "findByName":
       return card("search", data.pattern, data.rawOutput ?? data.truncatedOutput ?? data.findError, at(data.searchDirectory));
-    case "searchWeb": return card("search", data.query, data.summary ?? data.webDocuments);
+    case "searchWeb": return { ...card("search", data.query, data.summary ?? data.webDocuments),
+      rawInput: { query: data.query, searchType: data.searchType } };
     case "readUrlContent": return card("fetch", data.url, data.webDocument ?? data.resolvedUrl, at(data.contentPath));
     case "mcp":
     case "mcpTool": return card("mcp", [data.serverName, data.toolCall?.name].filter(Boolean).join(" · "),
       data.resultString ?? data.progressMessage ?? data.resultUri);
-    case "codeAction":
-      return { ...card("edit", data.description || diffs?.[0]?.path, data.actionResult,
-        diffs?.map(d => ({ path: d.path }))), content: diffs };
+    case "askQuestion": {
+      const questions: Payload[] = data.questions ?? [];
+      const answers = questions.flatMap(q => [
+        ...(q.selectedOptionIds ?? []).map((id: string) => q.options?.find((option: Payload) => option.id === id)?.text ?? id),
+        ...(q.writeInResponse ? [q.writeInResponse] : []),
+      ]);
+      return card("other", questions.map(q => q.question).filter(Boolean).join(" · ") || "Question",
+        answers.length ? answers.join("\n") : undefined);
+    }
+    case "codeAction": {
+      const edit = data.actionResult?.edit;
+      const spec = data.actionSpec;
+      const file = path(edit?.absoluteUri ?? spec?.createFile?.path ?? spec?.command?.file?.absoluteUri);
+      const kind = edit?.createFile || spec?.createFile ? "write" : "edit";
+      const locations = file ? [{ path: file }] : diffs?.map(d => ({ path: d.path }));
+      return { ...card(kind, data.description || file || diffs?.[0]?.path || (kind === "write" ? "Write file" : "Edit file"),
+        data.actionResult, locations), rawInput: spec ?? { description: data.description }, content: diffs };
+    }
     default: return card("other", data.commandLine ?? data.absolutePathUri ?? name,
       data.output ?? data.result, at(data.absolutePathUri));
   }

@@ -1513,7 +1513,7 @@ test("native generic tool steps format stepRenderInfo cleanly and large replays 
     const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: { description: "Edit file" } };
     first.edits = true;
     first.steps = [];
-    // Build 7 user turns, each with 3 codeAction edits (21 edits total > SYNC_DIFF_LIMIT=16, 6 revert boundaries > 4).
+    // Build 7 user turns, each with 3 codeAction edits (7 cumulative diffs > SYNC_DIFF_LIMIT=4, 6 revert boundaries > 4).
     for (let t = 0; t < 7; t++) {
       first.steps.push(prompt, edit, edit, edit, response);
     }

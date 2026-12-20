@@ -5,7 +5,7 @@ import { modelEntries } from "./models.js";
 import { usage } from "./history.js";
 import { respond } from "./interaction.js";
 import { randomUUID } from "node:crypto";
-import { basename, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import { AapError } from "@anywhere-labs/aap";
@@ -142,7 +142,8 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
           if (localFolder(ref?.absoluteUri)) user({ type: "resource_link", uri: ref.absoluteUri });
         }
         for (const entry of [...(input.images ?? []), ...(input.media ?? [])]) {
-          const uri = localFolder(entry.uri) ? entry.uri : state.media?.store(entry);
+          const file = [entry.uri, entry.sourceUri].find(value => typeof value === "string" && (localFolder(value) || isAbsolute(value)));
+          const uri = file ? (isAbsolute(file) ? pathToFileURL(file).href : file) : state.media?.store(entry);
           if (uri) user({ type: "image", uri, data: "", mimeType: entry.mimeType ?? "application/octet-stream" });
           else user({ type: "text", text: entry.displayName || entry.caption || "[Image]" });
         }
@@ -181,10 +182,24 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         if (next.startsWith(old)) chunk(kind, next.slice(old.length));
         else emit({ sessionUpdate: kind, messageId, replace: true, content: { type: "text", text: next } });
       }
+    } else if (step.errorMessage || step.type === "CORTEX_STEP_TYPE_ERROR_MESSAGE") {
+      const { error, shouldShowUser } = step.errorMessage ?? {};
+      if (shouldShowUser !== false && !isDeepStrictEqual(prev, step)) {
+        emit({ sessionUpdate: "notice", messageId, kind: "error",
+          title: error?.shortError || "Error", detail: error?.userErrorMessage });
+      }
     } else if (step.systemMessage) {
-      // A restart notice is server metadata, never an assistant response.
+      // Only display the UI projection. The raw message can contain instructions for the model.
+      const { renderInfo, eventType } = step.systemMessage;
+      if (renderInfo && !renderInfo.hidden && !isDeepStrictEqual(prev, step)) {
+        const blocks: Payload[] = renderInfo.contentBlocks ?? [];
+        const detail = renderInfo.markdown ?? blocks.map(b => b.markdown ?? b.terminal?.output).filter(Boolean).join("\n");
+        if (renderInfo.title || detail) emit({ sessionUpdate: "notice", messageId,
+          kind: eventType || "info", title: renderInfo.title || "Antigravity", detail });
+      }
     } else {
       const waiting = step.status?.endsWith("_WAITING");
+      if (!waiting && !prev?.status?.endsWith("_WAITING") && step.generic?.result?.stepRenderInfo?.hidden) continue;
       const tool = {
         toolCallId: messageId, ...toolDetails(step, state.diffs?.get(index)),
         status: waiting ? "pending" : /_(DONE|SKIPPED|CLEARED)$/.test(step.status) ? "completed" :

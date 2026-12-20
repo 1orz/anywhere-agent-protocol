@@ -1036,7 +1036,7 @@ export class AgyAgentAdapter implements AapHandler {
       supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
     });
     if (!this.acp && st.supportsRevert && !st.transcriptFallback) {
-      const enoughTurns = st.sessionId && this.engine.hasSession(st.sessionId) && this.engine.getTurns(st.sessionId).length >= 2;
+      const enoughTurns = st.sessionId && this.engine.hasSession(st.sessionId) && (this.engine.getSession(st.sessionId).turn_count ?? 0) >= 2;
       result.rewind = st.running ? cap(true, false, "turn_running")
         : enoughTurns ? cap(true) : cap(true, false, "requires_two_turns");
     }
@@ -1455,7 +1455,8 @@ export class AgyAgentAdapter implements AapHandler {
 
     // Match each subagent invocation chronologically to its actual parent user turn so subagents
     // appear in the turn that spawned them instead of all piling onto the last turn.
-    const allTurns = this.engine.getTurns(st.sessionId);
+    const allTurns = summaries.subagents.length && parentMetadata?.subagents.length
+      ? this.engine.getTurns(st.sessionId) : [];
     const existingSlotRefs = new Set<ID>();
     const userTurns: Turn[] = [];
     for (const turn of allTurns) {
@@ -1798,6 +1799,21 @@ export class AgyAgentAdapter implements AapHandler {
       case "subagent_started":
       case "subagent_completed": {
         this.handleSubagentUpdate(st, raw, kind);
+        break;
+      }
+      case "notice": {
+        const id = nativeMessageId(raw);
+        if (!id || !raw.title || typeof raw.title !== "string" || typeof raw.kind !== "string" || !raw.kind) break;
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        const existing = this.getTurnItem(st.sessionId, acc.turnId, id, slotId);
+        if (existing && existing.type !== "notice") break;
+        if (!existing) acc.itemCount++;
+        acc.hasNonUser = true;
+        this.engine.upsertItem(st.sessionId, acc.turnId, {
+          type: "notice", id, stable_id: id, kind: raw.kind, title: raw.title,
+          seq: existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId),
+          ...(typeof raw.detail === "string" && raw.detail ? { detail: raw.detail } : {}),
+        }, { slotId, silent: st.replaying });
         break;
       }
       case "compaction":
