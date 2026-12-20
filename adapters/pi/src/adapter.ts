@@ -852,7 +852,10 @@ export class PiAgentAdapter implements AapHandler {
   }
 
   private rememberLevels(model: string | undefined, levels?: string[]): void {
-    const valid = levels?.filter(isPiThinkingLevel);
+    const order: readonly PiThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const valid = levels
+      ?.filter(isPiThinkingLevel)
+      .sort((a, b) => order.indexOf(a) - order.indexOf(b));
     if (model && valid?.length) this.levelsByModel.set(model, valid);
   }
 
@@ -967,8 +970,12 @@ export class PiAgentAdapter implements AapHandler {
 
     // 2. Thinking / reasoning effort selection
     const levels = this.levelsFor(activeModelKey);
-    const effectiveThinking = levels.includes(params.thinkingLevel) ? params.thinkingLevel : levels[0] ?? "off";
     const thinkingDisabled = levels.length <= 1 && levels[0] === "off";
+    const effectiveThinking = levels.includes(params.thinkingLevel)
+      ? params.thinkingLevel
+      : thinkingDisabled
+        ? "off"
+        : undefined;
 
     selections.push({
       id: "thinking",
@@ -978,7 +985,7 @@ export class PiAgentAdapter implements AapHandler {
       placement: "primary",
       disabled: thinkingDisabled,
       ...(thinkingDisabled ? { disabled_reason: "model_no_reasoning" } : {}),
-      value: effectiveThinking,
+      ...(effectiveThinking !== undefined ? { value: effectiveThinking } : {}),
       options: levels.map((lvl) => ({
         value: lvl,
         label: lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1),

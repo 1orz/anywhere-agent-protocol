@@ -1272,13 +1272,13 @@ export class AgyAgentAdapter implements AapHandler {
       // Antigravity often leaves a conversation untitled; its last preview ("看看 code 里有什么") names it better
       // than "Untitled session" — but only until a later listing finds a real title.
       const title = this.listTitleFor(id, summary.title, summary.preview);
+      this.listedIds.add(id);
       this.ensureManagedSession(id, {
         appDataDir: summary.appDataDir,
         ...(summary.cwd ? { cwd: summary.cwd } : {}),
         ...(title ? { title } : {}),
         ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
       });
-      this.listedIds.add(id);
     }
 
     // Merge server-side `session/list` (covers conversations not yet flushed into SQLite).
@@ -1305,23 +1305,29 @@ export class AgyAgentAdapter implements AapHandler {
               seen.add(id);
               if (entry.archived === true) this.archivedIds.add(id);
               if (entry.archived === false) this.archivedIds.delete(id);
+              if (entry.isChild) {
+                this.childIds.add(id);
+                continue;
+              }
               if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
               const summary = index.summaries.get(id);
-              // The server lists the same placeholders the summary rows hold; drop them here too.
+              const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
+              // The server lists the same empty 0-step placeholders the summary rows hold; drop them here too.
+              const effectiveSteps = summary ? summary.stepCount : (entry.stepCount ?? 1);
               if (
-                summary &&
-                summary.stepCount === 0 &&
-                !summary.title?.trim() &&
-                !summary.preview?.trim() &&
-                !hasSessionContentSync(this.geminiDir, [summary.appDataDir, ...this.appDataDirs()], id) &&
+                effectiveSteps === 0 &&
+                !summary?.title?.trim() &&
+                !summary?.preview?.trim() &&
+                !serverTitle?.trim() &&
+                !hasSessionContentSync(this.geminiDir, [summary?.appDataDir ?? listDir, ...this.appDataDirs()], id) &&
                 !this.engine.hasSession(id)
               ) {
                 continue;
               }
-              const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
               const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title?.trim() || serverTitle, summary?.preview);
               const updatedAt = entry.updatedAt ?? summary?.updatedAt;
               const diskDir = findConversationFileAppDataDir(this.geminiDir, id, [listDir, ...this.appDataDirs()]);
+              this.listedIds.add(id);
               const session = this.ensureManagedSession(id, {
                 appDataDir: summary?.appDataDir ?? diskDir ?? listDir,
                 ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
@@ -1329,7 +1335,6 @@ export class AgyAgentAdapter implements AapHandler {
                 ...(updatedAt ? { updatedAt } : {}),
               });
               this.syncNativeMode(session, entry.nativeMode);
-              this.listedIds.add(id);
             }
             if (!res?.nextCursor) break;
             cursor = res.nextCursor;
@@ -2429,7 +2434,7 @@ export class AgyAgentAdapter implements AapHandler {
         }
       }
       this.applySetup(st, loaded);
-      const transcriptMeta = await this.readTranscriptMetadataFallback(st).catch(() => null);
+      const transcriptMeta = this.acp ? await this.readTranscriptMetadataFallback(st).catch(() => null) : null;
       if (this.acp) {
         this.reconcileCompactionsFromTranscript(st, transcriptMeta, preservedUpdatedAt);
         await this.restoreModelFromTranscript(st, transcriptMeta?.lastModel);
@@ -2917,8 +2922,9 @@ export class AgyAgentAdapter implements AapHandler {
     if (!this.acp) {
       const { rpc } = await this.pool.ensureWorker(this.createAppDataDirValue);
       const allowed = rpc instanceof NativeRuntime ? await rpc.permissionOptions(ctx.signal) : [];
+      const fallbackMode = allowed.includes(defaultPreset) ? defaultPreset : "default";
       if (allowed.length) selections.push(modeSelection(
-        isAgyPermissionPreset(draft.mode) && allowed.includes(draft.mode) ? draft.mode : "default", allowed));
+        isAgyPermissionPreset(draft.mode) && allowed.includes(draft.mode) ? draft.mode : fallbackMode, allowed));
     }
     return {
       agent: this.agentRef(),
@@ -2930,8 +2936,14 @@ export class AgyAgentAdapter implements AapHandler {
   }
 
   protected currentPermissionPreset(refreshFromDisk = false): AgyPermissionPreset {
-    if (refreshFromDisk && existsSync(agySettingsPath(this.geminiDir, this.primaryAppDataDir))) {
-      this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, this.primaryAppDataDir, this.options.acpArgs);
+    if (refreshFromDisk) {
+      const dirs = this.createAppDataDirValue !== this.primaryAppDataDir
+        ? [this.createAppDataDirValue, this.primaryAppDataDir]
+        : [this.primaryAppDataDir];
+      const existingDir = dirs.find((dir) => existsSync(agySettingsPath(this.geminiDir, dir)));
+      if (existingDir) {
+        this.permissionPreset = readAgySettingsPresetSync(this.geminiDir, existingDir, this.options.acpArgs);
+      }
     }
     return this.permissionPreset;
   }
@@ -2975,13 +2987,19 @@ export class AgyAgentAdapter implements AapHandler {
     const stopSummaries = rpc instanceof NativeRuntime ? rpc.watchSummaries() : undefined;
     const stop = this.startStoreWatcher();
     try {
-      yield* this.engine.watchSessions(
+      for await (const ev of this.engine.watchSessions(
         {
           ...(params.agent ? { agent: params.agent } : {}),
           ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
         },
         ctx.signal,
-      );
+      )) {
+        if (ev.type === "sessions_snapshot") {
+          yield { ...ev, sessions: ev.sessions.filter((session) => this.isListedAndVisible(session.id)) };
+        } else {
+          yield ev;
+        }
+      }
     } finally {
       stopSummaries?.();
       stop();
@@ -3040,6 +3058,7 @@ export class AgyAgentAdapter implements AapHandler {
     worker.openSessions.add(sessionId);
 
     this.deletedIds.delete(sessionId);
+    this.listedIds.add(sessionId);
     const st = this.ensureManagedSession(sessionId, {
       appDataDir,
       cwd,
@@ -3048,7 +3067,6 @@ export class AgyAgentAdapter implements AapHandler {
       hydrated: true,
     });
     this.applySetup(st, setup);
-    this.listedIds.add(sessionId);
 
     if (this.acp && (requestedModePreset !== undefined || this.permissionPreset !== "default")) {
       await this.syncAcpMode(st, worker, this.permissionPreset, ctx.signal);
@@ -4589,13 +4607,33 @@ export class AgyAgentAdapter implements AapHandler {
       if (Array.isArray(params.deletes)) for (const id of params.deletes) remove(id);
       for (const row of params.sessions as AgySessionListEntry[]) {
         const id = row.sessionId;
-        if (!id || this.deletedIds.has(id) || this.childIds.has(id)) continue;
+        if (!id || this.deletedIds.has(id)) continue;
+        if (row.isChild) { this.childIds.add(id); remove(id); continue; }
+        if (this.childIds.has(id)) continue;
         if (row.archived) { this.archivedIds.add(id); remove(id); continue; }
         this.archivedIds.delete(id);
-        const session = this.ensureManagedSession(id, { appDataDir: _worker.appDataDir, cwd: row.cwd, title: row.title ?? undefined,
-          updatedAt: row.updatedAt, createdAt: row.createdAt });
-        this.syncNativeMode(session, row.nativeMode);
+        const rawTitle = typeof row.title === "string" ? row.title.trim() : "";
+        // Drop empty 0-step placeholders streamed by JetboxSubscribeToSummaries so they never surface as "Untitled session".
+        if (
+          (row.stepCount ?? 0) === 0 &&
+          !rawTitle &&
+          !this.engine.hasSession(id) &&
+          !hasSessionContentSync(this.geminiDir, [_worker.appDataDir, ...this.appDataDirs()], id)
+        ) {
+          this.listedIds.delete(id);
+          continue;
+        }
+        const diskDir = findConversationFileAppDataDir(this.geminiDir, id, [_worker.appDataDir, ...this.appDataDirs()]);
+        const title = this.listTitleFor(id, rawTitle || undefined, undefined);
         this.listedIds.add(id);
+        const session = this.ensureManagedSession(id, {
+          appDataDir: diskDir ?? _worker.appDataDir,
+          cwd: row.cwd,
+          ...(title ? { title } : {}),
+          ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+          ...(row.createdAt ? { createdAt: row.createdAt } : {}),
+        });
+        this.syncNativeMode(session, row.nativeMode);
       }
       return;
     }
@@ -4612,7 +4650,20 @@ export class AgyAgentAdapter implements AapHandler {
         const turns = this.engine.getTurns(st.sessionId);
         const i = turns.findIndex(t => t.items.find(it => it.type === "user")?.stable_id === params.next);
         const turn = turns[i - 1];
-        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } });
+        if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } }, { preserveUpdatedAt: true });
+        return;
+      }
+      if (method === "native/tool_diff" && typeof params.toolCallId === "string" && isRecord(params.tool)) {
+        const turns = this.engine.getTurns(st.sessionId);
+        for (const turn of turns) {
+          const existing = turn.items.find(
+            (it) => it.type === "tool" && (it.id === params.toolCallId || it.stable_id === params.toolCallId),
+          );
+          if (!existing || existing.type !== "tool") continue;
+          const merged = mergeAgyToolCallIntoItem(existing, params.tool as unknown as AgyToolCall, existing.seq);
+          this.engine.upsertItem(st.sessionId, turn.id, { ...merged, id: existing.id });
+          return;
+        }
         return;
       }
       if (st.activePrompts.size) return;

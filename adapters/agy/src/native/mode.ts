@@ -1,4 +1,5 @@
 import { AapError, type Selection } from "@anywhere-labs/aap";
+import { DEFAULT_AGY_MODES } from "../mapper.js";
 import type { AgyPermissionPreset } from "../store.js";
 import type { Backend, Payload } from "./connect.js";
 
@@ -26,14 +27,24 @@ export function allowedModes(policy: Payload): AgyPermissionPreset[] {
 
 export function modeSelection(value: AgyPermissionPreset, allowed: AgyPermissionPreset[]): Selection {
   if (!allowed.includes(value)) value = allowed.includes("default") ? "default" : allowed[0] ?? "default";
-  return { id: "mode", kind: "single", label: "Conversation permissions", placement: "primary", role: "mode",
-    value, ...(value === "auto" ? { tone: "warning" as const } : value === "turbo" ? { tone: "danger" as const } : {}),
-    options: [
-      { value: "default", label: "Use host settings" },
-      { value: "request-review", label: "Request Review", description: "Ask before operations outside the sandbox." },
-      { value: "auto", label: "Auto", tone: "warning" as const },
-      { value: "turbo", label: "Turbo", tone: "danger" as const, description: "Allow unrestricted commands and file access." },
-    ].filter(option => allowed.includes(option.value as AgyPermissionPreset)) };
+  const matched = DEFAULT_AGY_MODES.find(option => option.value === value);
+  return {
+    id: "mode",
+    kind: "single",
+    label: "Local Permissions",
+    placement: "primary",
+    role: "mode",
+    value,
+    ...(matched?.tone ? { tone: matched.tone } : {}),
+    options: DEFAULT_AGY_MODES
+      .filter(option => allowed.includes(option.value))
+      .map(option => ({
+        value: option.value,
+        label: option.label,
+        description: option.description,
+        ...(option.tone ? { tone: option.tone } : {}),
+      })),
+  };
 }
 
 export async function policyFor(server: Backend, signal?: AbortSignal) {

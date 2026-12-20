@@ -77,7 +77,13 @@ export function buildPreSessionSelections(
         ...(m.description ? { description: m.description } : {}),
       })),
     });
-    const levels = selected?.supportsEffort ? (selected.supportedEffortLevels ?? []) : [];
+    const EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+    const rawLevels = selected?.supportsEffort ? (selected.supportedEffortLevels ?? []) : [];
+    const levels = [...rawLevels].sort((a, b) => {
+      const ai = EFFORT_ORDER.indexOf(a.toLowerCase() as (typeof EFFORT_ORDER)[number]);
+      const bi = EFFORT_ORDER.indexOf(b.toLowerCase() as (typeof EFFORT_ORDER)[number]);
+      return (ai === -1 ? EFFORT_ORDER.length : ai) - (bi === -1 ? EFFORT_ORDER.length : bi);
+    });
     if (levels.length > 0) {
       // The SDK advertises supported levels, but no default. Leave the flag unset when Claude decides.
       const wantedEffort = draft.effort ?? draft.thought_level;

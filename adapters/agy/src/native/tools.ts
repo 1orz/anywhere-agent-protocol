@@ -1,6 +1,76 @@
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import type { Payload } from "./connect.js";
 import { localFolder } from "./trajectory.js";
+
+function genericKind(info: Payload): string {
+  const icon = String(info.icon ?? info.aggregationKey ?? "").toLowerCase();
+  if (icon === "edit" || icon === "edits") return "edit";
+  if (icon === "terminal") return "execute";
+  if (icon === "search") return "search";
+  if (icon === "description" || icon === "file" || icon === "files" || icon === "folder") return "read";
+  if (icon === "globe" || icon === "web" || icon === "link") return "fetch";
+  const prefix = String(info.titlePrefix ?? "").toLowerCase();
+  if (prefix === "edited" || prefix === "created" || prefix === "wrote") return "edit";
+  if (prefix === "ran") return "execute";
+  if (prefix === "analyzed" || prefix === "read" || prefix === "listed") return "read";
+  if (prefix === "searched" || prefix === "found") return "search";
+  return "other";
+}
+
+function genericDetails(step: Payload, data: Payload) {
+  const info = data.result?.stepRenderInfo;
+  if (!info || typeof info !== "object") return undefined;
+  const locations: Payload[] = [];
+  const partTexts: string[] = [];
+  for (const part of Array.isArray(info.titleParts) ? info.titleParts : []) {
+    if (typeof part?.text === "string" && part.text.trim()) {
+      partTexts.push(part.text.trim());
+    }
+    const fileRef = part?.file ?? part?.fileDiff;
+    const filePath = localFolder(fileRef?.uri) ?? (typeof fileRef?.uri === "string" && isAbsolute(fileRef.uri) ? fileRef.uri : undefined);
+    if (filePath) {
+      locations.push({
+        path: filePath,
+        ...(typeof fileRef.startLine === "number" ? { line: fileRef.startLine } : {}),
+        ...(typeof fileRef.endLine === "number" ? { endLine: fileRef.endLine } : {}),
+      });
+      const stats = fileRef.diffStats;
+      if (stats && (stats.additions || stats.deletions)) {
+        const statParts = [
+          stats.additions ? `+${stats.additions}` : "",
+          stats.deletions ? `-${stats.deletions}` : "",
+        ].filter(Boolean);
+        partTexts.push(`${basename(filePath)} (${statParts.join(" ")})`);
+      } else {
+        partTexts.push(basename(filePath));
+      }
+    }
+  }
+  const prefix = typeof info.titlePrefix === "string" ? info.titlePrefix.trim() : "";
+  const title =
+    (typeof info.title === "string" && info.title.trim()) ||
+    [prefix, partTexts.join(" ")].filter(Boolean).join(" ") ||
+    "generic";
+  const blocks = Array.isArray(info.contentBlocks) ? info.contentBlocks : [];
+  const terminal = blocks.find((b: Payload) => b?.terminal)?.terminal;
+  const output = terminal
+    ? {
+        command: terminal.command,
+        output: terminal.output ?? terminal.combinedOutput,
+        exitCode: terminal.exitCode,
+      }
+    : typeof info.markdown === "string"
+      ? info.markdown
+      : data.result;
+  return {
+    name: "generic",
+    kind: genericKind(info),
+    title,
+    ...(locations.length ? { locations } : {}),
+    rawInput: terminal ? { command: terminal.command } : data,
+    rawOutput: step.error ?? output,
+  };
+}
 
 export function toolDetails(step: Payload, diffs?: Payload[]) {
   const name = String(step.type ?? "tool").replace(/^CORTEX_STEP_TYPE_/, "").toLowerCase();
@@ -16,6 +86,9 @@ export function toolDetails(step: Payload, diffs?: Payload[]) {
     name, kind, title: title || name, locations, rawInput: data, rawOutput: step.error ?? output,
   });
   switch (key) {
+    case "generic":
+      return genericDetails(step, data) ?? card("other", data.commandLine ?? data.absolutePathUri ?? name,
+        data.output ?? data.result, at(data.absolutePathUri));
     case "runCommand":
       return card("execute", data.commandLine || data.proposedCommandLine || data.command,
         { output: data.combinedOutput?.full ?? data.combinedOutputSnapshot?.full,

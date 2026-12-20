@@ -307,6 +307,13 @@ export function mergeToolCallIntoItem(
   };
 }
 
+const EFFORT_LEVEL_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function effortLevelRank(value: string): number {
+  const idx = EFFORT_LEVEL_ORDER.indexOf(value.toLowerCase() as (typeof EFFORT_LEVEL_ORDER)[number]);
+  return idx === -1 ? EFFORT_LEVEL_ORDER.length : idx;
+}
+
 function resolveConfigOptionId(opt: AcpSessionConfigOption): string | undefined {
   return opt.configId ?? opt.id;
 }
@@ -406,7 +413,7 @@ export function mapAcpSelections(
         continue;
       }
 
-      const currentStr = rawValue !== undefined ? String(rawValue) : "";
+      const currentStr = rawValue !== undefined ? String(rawValue) : undefined;
       const flatOptions: SelectionOption[] = [];
       for (const item of opt.options ?? []) {
         if (isGroupOption(item)) {
@@ -429,14 +436,18 @@ export function mapAcpSelections(
         }
       }
 
+      if (role === "effort" && flatOptions.length > 1) {
+        flatOptions.sort((a, b) => effortLevelRank(a.value) - effortLevelRank(b.value));
+      }
+
       selections.push({
         id: optId,
         kind: "single",
         role,
         label: opt.name,
         placement: role === "model" || role === "mode" || role === "permission" || role === "effort" ? "primary" : "overflow",
-        ...(inferOptionTone(role, currentStr) ? { tone: inferOptionTone(role, currentStr) } : {}),
-        value: currentStr,
+        ...(currentStr !== undefined && inferOptionTone(role, currentStr) ? { tone: inferOptionTone(role, currentStr) } : {}),
+        ...(currentStr !== undefined ? { value: currentStr } : {}),
         options: flatOptions,
         ...(availability.disabled ? { disabled: true } : {}),
         ...(availability.disabledReason ? { disabled_reason: availability.disabledReason } : {}),

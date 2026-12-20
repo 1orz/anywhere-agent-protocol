@@ -24,6 +24,44 @@ import { Handoff, readView, type RecordView } from "./handoff.js";
 import { findSidecar } from "./plugin.js";
 import { desktopRunning, launch, serverPath, type NativeOptions } from "./server.js";
 import { localFolder, message, models, projectFor, projectSteps, type Projection } from "./trajectory.js";
+import { toolDetails } from "./tools.js";
+
+const SYNC_DIFF_LIMIT = 16;
+const DIFF_CONCURRENCY = 8;
+const SYNC_CHECKPOINT_LIMIT = 4;
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const count = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: count }, async () => {
+    while (cursor < items.length) {
+      const i = cursor++;
+      results[i] = await worker(items[i]!);
+    }
+  }));
+  return results;
+}
+
+function parseTurnDiffEdits(diff: Payload | undefined): Payload[] {
+  return Object.entries<Payload>(diff?.fileDiffs ?? {}).flatMap(([uri, file]) => {
+    const path = localFolder(uri);
+    return path ? [{ type: "diff", path, oldText: file.originalContents ?? "", newText: file.modifiedContents ?? "" }] : [];
+  });
+}
+
+function turnStartFor(view: RecordView, index: number): number {
+  const minIndex = view.startIndex ?? 0;
+  for (let i = index; i >= minIndex; i--) {
+    if (view.steps[i]?.userInput) return i;
+  }
+  return minIndex;
+}
 
 type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
 type Catalog = NonNullable<AgySessionSetupResult["models"]>;
@@ -37,6 +75,7 @@ interface Session extends Projection {
   reserved?: Lease;
   editing?: boolean;
   previews?: { backend: string; track: string; checked: Map<number, number> };
+  backfill?: AbortController;
   command?: Payload[];
   observers: number;
   refreshing?: Promise<void>;
@@ -51,12 +90,22 @@ export interface RuntimeOptions {
 }
 
 function outcome(view: RecordView) {
-  const last = view.steps.slice().reverse().find(step => !step.systemMessage);
+  let last: Payload | undefined;
+  for (let i = view.steps.length - 1; i >= (view.startIndex ?? 0); i--) {
+    const step = view.steps[i];
+    if (step && !step.systemMessage) { last = step; break; }
+  }
   return { stopReason: last?.status?.endsWith("_CANCELED") ? "cancelled" : "end_turn" };
 }
 
 function changed(state: Session, view: RecordView) {
-  return state.wasRunning || !view.idle || !isDeepStrictEqual(state.steps, view.steps);
+  if (state.wasRunning || !view.idle) return true;
+  if (state.steps.length !== view.steps.length) return true;
+  const start = view.startIndex ?? 0;
+  for (let i = start; i < view.steps.length; i++) {
+    if (!isDeepStrictEqual(state.steps[i], view.steps[i])) return true;
+  }
+  return false;
 }
 
 /** In-process port for the existing AAP timeline mapper. Only Connect requests cross the process boundary. */
@@ -69,6 +118,10 @@ export class NativeRuntime {
   private readonly draftModels = new Map<string, string>();
   private lastPolicy?: AgyPermissionPreset[];
   private readonly sessions = new Map<string, Session>();
+  private foregroundDepth = 0;
+  private foregroundIdle?: Promise<void>;
+  private releaseForeground?: () => void;
+  private activeBackfill?: AbortController;
   private readonly children: ChildTimelines;
   private readonly listeners = new Set<AgyNotificationHandler>();
   private readonly closing = new Set<(reason?: string) => void>();
@@ -101,9 +154,40 @@ export class NativeRuntime {
   onRequest(fn: AgyRequestHandler) { this.ask = fn; }
   private emit(method: string, body: Payload) { for (const fn of this.listeners) void fn(method, body); }
 
+  private async withForeground<T>(fn: () => Promise<T>): Promise<T> {
+    if (++this.foregroundDepth === 1) {
+      this.foregroundIdle = new Promise<void>(resolve => { this.releaseForeground = resolve; });
+    }
+    try { return await fn(); }
+    finally {
+      if (--this.foregroundDepth === 0) {
+        this.releaseForeground?.();
+        this.releaseForeground = undefined;
+        this.foregroundIdle = undefined;
+      }
+    }
+  }
+
+  private async waitForForegroundIdle(signal: AbortSignal): Promise<boolean> {
+    while (this.foregroundDepth > 0) {
+      if (signal.aborted || this.isClosed) return false;
+      const waitIdle = this.foregroundIdle;
+      if (!waitIdle) break;
+      await Promise.race([
+        waitIdle,
+        new Promise<void>(resolve => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        }),
+      ]);
+    }
+    return !signal.aborted && !this.isClosed;
+  }
+
   async close() {
     if (this.isClosed) return;
     this.isClosed = true;
+    this.activeBackfill?.abort();
     this.stop.abort();
     for (const id of this.sessions.keys()) this.forget(id);
     await this.handoff.close();
@@ -114,6 +198,7 @@ export class NativeRuntime {
   private forget(id: string) {
     const state = this.sessions.get(id);
     state?.watching?.abort();
+    state?.backfill?.abort();
     state?.reserved?.release();
     state?.approvals.forEach(ctrl => ctrl.abort());
     this.children.forget(id);
@@ -189,11 +274,27 @@ export class NativeRuntime {
   }
 
   private summaries(rows: Record<string, Payload>, partial = false) {
-    return Object.entries(rows).map(([sessionId, row]) => ({
-      sessionId, nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset), title: row.annotations?.title || row.summary, archived: !!row.annotations?.archived,
-      cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
-      updatedAt: row.lastModifiedTime, createdAt: row.createdTime,
-    }));
+    return Object.entries(rows).map(([sessionId, row]) => {
+      const rootId = typeof row.trajectoryMetadata?.rootConversationId === "string"
+        ? row.trajectoryMetadata.rootConversationId
+        : undefined;
+      const isChild = Boolean(
+        row.parentConversationId ||
+        (typeof row.nestingDepth === "number" && row.nestingDepth > 0) ||
+        (rootId && rootId !== sessionId),
+      );
+      return {
+        sessionId,
+        nativeMode: partial && row.annotations === undefined ? undefined : nativePreset(row.annotations?.permissionPreset),
+        title: row.annotations?.title || row.summary,
+        archived: !!row.annotations?.archived,
+        stepCount: typeof row.stepCount === "number" ? row.stepCount : 0,
+        ...(isChild ? { isChild: true } : {}),
+        cwd: localFolder(row.workspaces?.[0]?.workspaceFolderAbsoluteUri),
+        updatedAt: row.lastModifiedTime || row.createdTime,
+        createdAt: row.createdTime,
+      };
+    });
   }
 
   private subscription?: AbortController;
@@ -254,56 +355,184 @@ export class NativeRuntime {
     return { ...setup(id, catalog), nativeMode: "default" as const, allowedModes, availableCommands, supportsRevert: this.handoff.owner(id)?.supportsRevert !== false };
   }
 
+  private recordEditDiffs(state: Session, view: RecordView, index: number, edits: Payload[]): Payload[] {
+    // A patch may contain only the latest edit. Earlier diffs still
+    // belong to this turn until the nearest user input.
+    const minIndex = view.startIndex ?? 0;
+    const seen: Payload[] = [];
+    for (let i = index - 1; i >= minIndex && !view.steps[i]?.userInput; i--) {
+      const earlier = state.diffs?.get(i);
+      if (earlier) seen.push(...earlier);
+    }
+    const changes = edits.filter(edit => !seen.some(old => isDeepStrictEqual(old, edit)));
+    if (changes.length) (state.diffs ??= new Map()).set(index, changes);
+    return changes;
+  }
+
   private async update(id: string, state: Session, server: Backend, view: RecordView, indices?: number[]) {
     // GetTurnDiff aggregates a whole turn. Attach it once even when a model
     // uses several edit tools for the same file.
-    const updates = indices?.slice().sort((a, b) => a - b);
-    for (const [index, step] of updates ? updates.map(i => [i, view.steps[i]!] as const) : view.steps.entries()) {
-      if (step.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
-        const diff = await server.call("GetTurnDiff", { conversationId: id, stepIndex: index }, AbortSignal.timeout(3000))
-          .catch(() => undefined);
-        const edits = Object.entries<Payload>(diff?.fileDiffs ?? {}).flatMap(([uri, file]) => {
-          const path = localFolder(uri);
-          return path ? [{ type: "diff", path, oldText: file.originalContents ?? "", newText: file.modifiedContents ?? "" }] : [];
-        });
-        // A patch may contain only the latest edit. Earlier diffs still
-        // belong to this turn until the nearest user input.
-        const seen: Payload[] = [];
-        for (let i = index - 1; i >= 0 && !view.steps[i]?.userInput; i--) {
-          const earlier = state.diffs?.get(i);
-          if (earlier) seen.push(...earlier);
+    const startIndex = view.startIndex ?? 0;
+    const diffCandidates: number[] = [];
+    if (indices) {
+      for (const index of indices.slice().sort((a, b) => a - b)) {
+        const step = view.steps[index];
+        if (step?.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
+          diffCandidates.push(index);
         }
-        const changes = edits.filter(edit => !seen.some(old => isDeepStrictEqual(old, edit)));
-        if (changes.length) (state.diffs ??= new Map()).set(index, changes);
+      }
+    } else {
+      for (let index = startIndex; index < view.steps.length; index++) {
+        const step = view.steps[index];
+        if (step?.codeAction && step.status?.endsWith("_DONE") && !isDeepStrictEqual(state.steps[index], step)) {
+          diffCandidates.push(index);
+        }
       }
     }
+
+    let syncDiffIndices = diffCandidates;
+    let olderDiffIndices: number[] = [];
+    if (!indices && diffCandidates.length > SYNC_DIFF_LIMIT) {
+      // Keep the entire turn containing the split boundary synchronous so per-turn
+      // diff deduplication stays exact for both sync and background batches.
+      const splitTurnStart = turnStartFor(view, diffCandidates[diffCandidates.length - SYNC_DIFF_LIMIT]!);
+      let splitPos = diffCandidates.findIndex(idx => idx >= splitTurnStart);
+      if (splitPos < 0) splitPos = diffCandidates.length - SYNC_DIFF_LIMIT;
+      syncDiffIndices = diffCandidates.slice(splitPos);
+      olderDiffIndices = diffCandidates.slice(0, splitPos);
+    }
+
+    if (syncDiffIndices.length) {
+      const fetched = await mapConcurrent(syncDiffIndices, DIFF_CONCURRENCY, async index => {
+        const diff = await server.call("GetTurnDiff", { conversationId: id, stepIndex: index }, AbortSignal.timeout(3000))
+          .catch(() => undefined);
+        return [index, parseTurnDiffEdits(diff)] as const;
+      });
+      for (const [index, edits] of fetched) {
+        this.recordEditDiffs(state, view, index, edits);
+      }
+    }
+
     projectSteps(id, view, state, server, update => this.emit("session/update", { sessionId: id, update }),
       this.ask, indices);
     state.wasRunning = !view.idle;
-    if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view);
+    const backfillSignal = (!indices && (olderDiffIndices.length || server.supportsRevert !== false))
+      ? this.resetBackfill(state)
+      : state.backfill?.signal;
+    if (olderDiffIndices.length && backfillSignal) {
+      void this.backfillDiffs(id, state, server, view, olderDiffIndices, backfillSignal);
+    }
+    if (server.supportsRevert !== false && view.idle) await this.checkpoints(id, state, server, view, backfillSignal);
     if (!indices || view.idle || indices.some(i => view.steps[i]?.invokeSubagent)) await this.children.update(id, server, view);
   }
 
-  private async checkpoints(id: string, state: Session, server: Backend, view: RecordView) {
+  private resetBackfill(state: Session): AbortSignal {
+    this.activeBackfill?.abort();
+    state.backfill?.abort();
+    const ctrl = new AbortController();
+    state.backfill = ctrl;
+    this.activeBackfill = ctrl;
+    return AbortSignal.any([this.stop.signal, ctrl.signal]);
+  }
+
+  private async backfillDiffs(
+    id: string,
+    state: Session,
+    server: Backend,
+    view: RecordView,
+    olderIndices: number[],
+    signal: AbortSignal,
+  ) {
+    // Defer slightly so immediate follow-up foreground requests never contend with backfill.
+    try { await wait(80, undefined, { signal }); } catch { return; }
+    // Group by turn and backfill newest turns first so scrolling up finds diffs ready.
+    const byTurn = new Map<number, number[]>();
+    for (const index of olderIndices) {
+      const start = turnStartFor(view, index);
+      let list = byTurn.get(start);
+      if (!list) { list = []; byTurn.set(start, list); }
+      list.push(index);
+    }
+    const turns = [...byTurn.values()].reverse();
+    for (const turnIndices of turns) {
+      if (!await this.waitForForegroundIdle(signal)) return;
+      if (signal.aborted || this.isClosed || server.exited || this.sessions.get(id) !== state) return;
+      const fetched = await mapConcurrent(turnIndices, 2, async index => {
+        if (signal.aborted) return [index, [] as Payload[]] as const;
+        const diff = await server.call(
+          "GetTurnDiff",
+          { conversationId: id, stepIndex: index },
+          AbortSignal.any([signal, AbortSignal.timeout(3000)]),
+        ).catch(() => undefined);
+        return [index, parseTurnDiffEdits(diff)] as const;
+      });
+      if (signal.aborted || this.isClosed || this.sessions.get(id) !== state) return;
+      for (const [index, edits] of fetched) {
+        const changes = this.recordEditDiffs(state, view, index, edits);
+        const step = view.steps[index];
+        if (!changes.length || !step) continue;
+        const toolCallId = view.track + ":" + index;
+        this.emit("native/tool_diff", {
+          sessionId: id,
+          toolCallId,
+          tool: { toolCallId, ...toolDetails(step, changes), status: "completed" },
+        });
+      }
+    }
+  }
+
+  private async checkpoints(id: string, state: Session, server: Backend, view: RecordView, bgSignal?: AbortSignal) {
     if (state.previews?.backend !== server.id || state.previews.track !== view.track) {
       state.previews = { backend: server.id, track: view.track, checked: new Map() };
     }
     const { checked } = state.previews;
+    const startIndex = view.startIndex ?? 0;
     let lastEdit = -1;
-    for (const [i, step] of view.steps.entries()) if (step.codeAction) lastEdit = i;
+    for (let i = startIndex; i < view.steps.length; i++) {
+      if (view.steps[i]?.codeAction) lastEdit = i;
+    }
+    if (lastEdit < 0) return;
     // The preview includes all edits after this boundary. Retry an empty
     // result after another edit, and retry transient errors on the next read.
-    const starts = view.steps.flatMap((s, i) => s.userInput && i <= lastEdit ? [i] : []);
+    const starts: number[] = [];
+    for (let i = startIndex; i <= lastEdit; i++) {
+      if (view.steps[i]?.userInput) starts.push(i);
+    }
     const pending = starts.slice(1).filter(i => (checked.get(i) ?? -1) < lastEdit);
-    for (let offset = 0; offset < pending.length; offset += 4) {
-      await Promise.all(pending.slice(offset, offset + 4).map(async index => {
-        const result = await server.call("GetRevertPreview", { cascadeId: id, stepIndex: index - 1 },
-          AbortSignal.timeout(2000)).catch(() => undefined);
-        if (!result) return;
+    if (!pending.length) return;
+
+    const runBatch = async (batch: number[], signal?: AbortSignal) => {
+      await Promise.all(batch.map(async index => {
+        if (signal?.aborted) return;
+        const timeout = AbortSignal.timeout(2000);
+        const result = await server.call(
+          "GetRevertPreview",
+          { cascadeId: id, stepIndex: index - 1 },
+          signal ? AbortSignal.any([signal, timeout]) : timeout,
+        ).catch(() => undefined);
+        if (!result || signal?.aborted) return;
         const restorable = Boolean(result.codeEditPreviews?.length);
         checked.set(index, restorable ? Infinity : lastEdit);
         if (restorable) this.emit("native/checkpoint", { sessionId: id, next: view.track + ":" + index });
       }));
+    };
+
+    const syncPending = pending.slice(-SYNC_CHECKPOINT_LIMIT);
+    const olderPending = pending.slice(0, -SYNC_CHECKPOINT_LIMIT);
+    await runBatch(syncPending);
+
+    if (olderPending.length) {
+      const signal = bgSignal ?? this.stop.signal;
+      void (async () => {
+        try { await wait(120, undefined, { signal }); } catch { return; }
+        const newestFirst = olderPending.slice().reverse();
+        for (let offset = 0; offset < newestFirst.length; offset += 2) {
+          if (!await this.waitForForegroundIdle(signal)) return;
+          if (signal.aborted || this.isClosed || server.exited || this.sessions.get(id) !== state) return;
+          if (state.active || state.editing || state.previews?.backend !== server.id || state.previews.track !== view.track) return;
+          await runBatch(newestFirst.slice(offset, offset + 2), signal);
+        }
+      })();
     }
   }
 
@@ -312,11 +541,23 @@ export class NativeRuntime {
   }
 
   private async load(id: string, replay: boolean, signal?: AbortSignal) {
+    return this.withForeground(async () => {
     const lease = await this.handoff.acquire(id, signal);
     const state = this.session(id);
     try {
-      state.catalog = await models(lease.backend, signal);
-      const selected = lease.view.steps.slice().reverse().find(step => step.userInput)?.userInput?.userConfig?.plannerConfig?.planModel;
+      const [catalog, allowedModes] = await Promise.all([
+        models(lease.backend, signal),
+        this.permissionPolicy(lease.backend, signal),
+      ]);
+      state.catalog = catalog;
+      let selected: string | undefined;
+      for (let i = lease.view.steps.length - 1; i >= (lease.view.startIndex ?? 0); i--) {
+        const step = lease.view.steps[i];
+        if (step?.userInput) {
+          selected = step.userInput.userConfig?.plannerConfig?.planModel;
+          break;
+        }
+      }
       const draft = this.draftModels.get(id);
       const available = (model: string | undefined) => state.catalog.availableModels?.some(e => e.modelId === model);
       if (draft && available(draft)) state.catalog.currentModelId = draft;
@@ -324,8 +565,10 @@ export class NativeRuntime {
         this.draftModels.delete(id);
         if (selected && available(selected)) state.catalog.currentModelId = selected;
       }
-      const availableCommands = commandList(await commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal));
+      const commandsTask = commands(lease.backend, id, lease.view.project, state.catalog.currentModelId, signal);
+      const modeTask = allowedModes.length ? readMode(lease.backend, id, signal).catch(() => undefined) : Promise.resolve(undefined);
       if (replay) {
+        state.backfill?.abort();
         state.steps = [];
         state.diffs?.clear();
         state.previews = undefined;
@@ -335,10 +578,11 @@ export class NativeRuntime {
       if (!lease.view.idle && !state.active) {
         setImmediate(() => this.watchExternal(id));
       }
-      const allowedModes = await this.permissionPolicy(lease.backend, signal);
-      const nativeMode = allowedModes.length ? await readMode(lease.backend, id, signal).catch(() => undefined) : undefined;
+      const [rawCommands, nativeMode] = await Promise.all([commandsTask, modeTask]);
+      const availableCommands = commandList(rawCommands);
       return { ...setup(id, state.catalog), nativeMode, allowedModes, availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
+    });
   }
 
   async remove(id: string, signal?: AbortSignal, onlyEmpty = false) {

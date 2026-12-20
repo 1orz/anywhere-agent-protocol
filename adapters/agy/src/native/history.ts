@@ -8,7 +8,10 @@ export function boundary(turns: Turn[], target: string, view: RecordView) {
   const i = turns.findIndex(t => t.id === target);
   if (i < 0) throw new AapError("not_found", "Unknown turn");
   const users = turns.flatMap(t => t.items.filter(item => item.type === "user"));
-  const starts = view.steps.flatMap((step, index) => step.userInput ? [index] : []);
+  const starts: number[] = [];
+  for (let idx = view.startIndex ?? 0; idx < view.steps.length; idx++) {
+    if (view.steps[idx]?.userInput) starts.push(idx);
+  }
   if (!view.idle || !users.length || starts.length !== users.length ||
       users.some((item, j) => (item.stable_id ?? item.id) !== view.track + ":" + starts[j])) {
     throw new AapError("busy", "Antigravity history has changed. Refresh this conversation.");
@@ -22,10 +25,10 @@ function tokenCount(value: unknown) {
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
-export function usage(steps: Payload[]) {
+export function usage(steps: Payload[], startIndex = 0) {
   let input = 0, output = 0, used = 0;
-  for (const step of steps) {
-    const value = step.metadata?.modelUsage;
+  for (let i = startIndex; i < steps.length; i++) {
+    const value = steps[i]?.metadata?.modelUsage;
     if (!value) continue;
     const prompt = tokenCount(value.inputTokens) + tokenCount(value.cacheReadTokens);
     const reply = tokenCount(value.outputTokens);

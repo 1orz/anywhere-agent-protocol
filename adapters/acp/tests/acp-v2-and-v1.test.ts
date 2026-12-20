@@ -2932,3 +2932,27 @@ test("ACP buffers early and delayed setup, skips disabled/no-op writes and reche
   await assert.rejects(adapter.setSelections({ session_id: first.session.id, values: { locked: true } }, {}), { code: "invalid_argument" });
   await assert.rejects(adapter.setSelections({ session_id: first.session.id, values: { typo: true } }, {}), { code: "invalid_argument" });
 });
+
+test("mapAcpSelections sorts effort options monotonically weak-to-strong and omits unset value", async () => {
+  const { mapAcpSelections } = await import("../src/mapper.js");
+  const mapped = mapAcpSelections([
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      options: [
+        { value: "high", name: "High" },
+        { value: "low", name: "Low" },
+        { value: "xhigh", name: "Extra" },
+        { value: "medium", name: "Medium" },
+      ],
+    },
+  ]);
+  assert.equal(mapped.length, 1);
+  assert.equal(mapped[0]?.value, undefined);
+  assert.deepEqual(
+    mapped[0]?.options?.map((o) => o.value),
+    ["low", "medium", "high", "xhigh"],
+  );
+});

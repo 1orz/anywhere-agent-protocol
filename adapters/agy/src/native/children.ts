@@ -10,8 +10,15 @@ type Lease = Awaited<ReturnType<Handoff["acquire"]>>;
 type Child = Projection & { parent: string; running: boolean; cancelling?: boolean };
 
 function ids(view: RecordView): Set<string> {
-  return new Set(view.steps.flatMap(step => (step.invokeSubagent?.results ?? [])
-    .map((r: Payload) => r.conversationId).filter((id: unknown) => typeof id === "string" && id)));
+  const out = new Set<string>();
+  for (let i = view.startIndex ?? 0; i < view.steps.length; i++) {
+    const step = view.steps[i];
+    if (!step?.invokeSubagent?.results) continue;
+    for (const r of step.invokeSubagent.results) {
+      if (typeof r?.conversationId === "string" && r.conversationId) out.add(r.conversationId);
+    }
+  }
+  return out;
 }
 
 /** Children have their own trajectories. Keep the parent backend pinned
@@ -35,27 +42,32 @@ export class ChildTimelines {
   }
 
   async update(parent: string, server: Backend, view: RecordView) {
-    for (const id of ids(view)) {
-      if (id === parent || this.following.has(id)) continue;
+    const pending = [...ids(view)].filter(id => {
+      if (id === parent || this.following.has(id)) return false;
       const state = this.states.get(id);
-      if (state && (state.parent !== parent || !state.running)) continue;
-      const latest = await readView(server, id, AbortSignal.timeout(2000)).catch(() => undefined);
-      if (!latest || this.following.has(id)) continue;
-      this.project(parent, id, server, latest);
-      if (!latest.idle) {
-        // The caller still holds a parent lease here. Do not let it release
-        // until this child has its own hold on the very same backend.
-        this.following.add(id);
-        try {
-          const lease = await this.handoff.acquire(parent, this.signal);
-          this.follow(parent, id, server, lease, latest);
-        } catch {
-          this.following.delete(id);
-          const child = this.states.get(id);
-          if (child) child.running = false;
-          if (!this.signal.aborted) this.status(parent, id, "failed");
+      return !(state && (state.parent !== parent || !state.running));
+    });
+    for (let offset = 0; offset < pending.length; offset += 4) {
+      await Promise.all(pending.slice(offset, offset + 4).map(async id => {
+        if (this.following.has(id)) return;
+        const latest = await readView(server, id, AbortSignal.timeout(2000)).catch(() => undefined);
+        if (!latest || this.following.has(id)) return;
+        this.project(parent, id, server, latest);
+        if (!latest.idle) {
+          // The caller still holds a parent lease here. Do not let it release
+          // until this child has its own hold on the very same backend.
+          this.following.add(id);
+          try {
+            const lease = await this.handoff.acquire(parent, this.signal);
+            this.follow(parent, id, server, lease, latest);
+          } catch {
+            this.following.delete(id);
+            const child = this.states.get(id);
+            if (child) child.running = false;
+            if (!this.signal.aborted) this.status(parent, id, "failed");
+          }
         }
-      }
+      }));
     }
   }
 

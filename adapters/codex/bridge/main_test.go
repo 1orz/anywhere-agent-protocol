@@ -1,15 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"github.com/coder/websocket"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -349,5 +355,265 @@ func TestEnvironmentProxy(t *testing.T) {
 		}
 	default:
 		t.Fatal("HTTPS proxy was ignored")
+	}
+}
+
+func TestUpstreamWebSocketUpgradeOverHTTP2Server(t *testing.T) {
+	// Upstream TLS server advertising HTTP/2 (just like https://chatgpt.com).
+	upstreamSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backend-api/codex/responses" && isWebSocketUpgrade(r.Header) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Errorf("upstream websocket accept failed: %v", err)
+				return
+			}
+			defer c.CloseNow()
+			typ, msg, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_ = c.Write(r.Context(), typ, append([]byte("echo:"), msg...))
+			return
+		}
+		if r.URL.Path == "/backend-api/codex/models" {
+			w.Header().Set("X-Proto", r.Proto)
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	upstreamSrv.EnableHTTP2 = true
+	upstreamSrv.StartTLS()
+	defer upstreamSrv.Close()
+
+	targetURL, err := url.Parse(upstreamSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTransport := upstreamSrv.Client().Transport.(*http.Transport).Clone()
+	b := newBridge()
+	b.logger = nil
+	b.upstream = newUpstreamProxy(targetURL, baseTransport, nil)
+
+	proxySrv := httptest.NewServer(b)
+	defer proxySrv.Close()
+
+	// 1. Regular HTTPS API request continues to work cleanly (over HTTP/2).
+	resp, err := http.Get(proxySrv.URL + b.prefix + "/backend-api/codex/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 for HTTP request, got %d", resp.StatusCode)
+	}
+
+	// 2. WebSocket upgrade request forces HTTP/1.1 ALPN so 101 Switching Protocols succeeds.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + b.prefix + "/backend-api/codex/responses"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket upgrade through reverse proxy failed: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "echo:hello" {
+		t.Fatalf("expected echo:hello, got %q", string(got))
+	}
+}
+
+func TestAccountsCheckBackfillsUnconstrainedWorkspaceOrigin(t *testing.T) {
+	upstreamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != accountsCheckPath {
+			w.WriteHeader(404)
+			return
+		}
+		switch r.URL.Query().Get("mode") {
+		case "map_gzip":
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			_, _ = gz.Write([]byte(`{"accounts":{"a1":{"account":{"account_id":"a1","workspace_backend_origin":null}},"a2":{"account":{"account_id":"a2","workspace_backend_origin":"https://eu.example.com"}}}}`))
+			_ = gz.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(200)
+			_, _ = w.Write(buf.Bytes())
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"accounts":[{"id":"p1","workspace_backend_origin":"NO_CONSTRAINT","account_routing_override":"NO_CONSTRAINT"},{"id":"p2","workspace_backend_origin":"https://gov.example.com"},{"id":"p3"}],"default_account_id":"p1"}`))
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	targetURL, err := url.Parse(upstreamSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOrigin := "https://" + targetURL.Host
+	baseTransport := upstreamSrv.Client().Transport.(*http.Transport).Clone()
+	b := newBridge()
+	b.logger = nil
+	b.upstream = newUpstreamProxy(targetURL, baseTransport, nil)
+
+	proxySrv := httptest.NewServer(b)
+	defer proxySrv.Close()
+
+	// 1. List format: NO_CONSTRAINT and missing get upstream HTTPS origin; explicit HTTPS origin preserved.
+	resp, err := http.Get(proxySrv.URL + b.prefix + accountsCheckPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var listDoc struct {
+		Accounts []map[string]any `json:"accounts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listDoc); err != nil {
+		t.Fatal(err)
+	}
+	if len(listDoc.Accounts) != 3 {
+		t.Fatalf("expected 3 accounts, got %d", len(listDoc.Accounts))
+	}
+	if listDoc.Accounts[0]["workspace_backend_origin"] != wantOrigin {
+		t.Fatalf("expected NO_CONSTRAINT rewritten to %q, got %v", wantOrigin, listDoc.Accounts[0]["workspace_backend_origin"])
+	}
+	if listDoc.Accounts[1]["workspace_backend_origin"] != "https://gov.example.com" {
+		t.Fatalf("explicit HTTPS origin should be preserved, got %v", listDoc.Accounts[1]["workspace_backend_origin"])
+	}
+	if listDoc.Accounts[2]["workspace_backend_origin"] != wantOrigin {
+		t.Fatalf("missing origin should be backfilled to %q, got %v", wantOrigin, listDoc.Accounts[2]["workspace_backend_origin"])
+	}
+
+	// 2. Map format + gzip upstream response.
+	resp2, err := http.Get(proxySrv.URL + b.prefix + accountsCheckPath + "?mode=map_gzip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected Content-Encoding stripped after rewrite, got %q", resp2.Header.Get("Content-Encoding"))
+	}
+	var mapDoc struct {
+		Accounts map[string]struct {
+			Account map[string]any `json:"account"`
+		} `json:"accounts"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&mapDoc); err != nil {
+		t.Fatal(err)
+	}
+	if mapDoc.Accounts["a1"].Account["workspace_backend_origin"] != wantOrigin {
+		t.Fatalf("expected null origin rewritten to %q, got %v", wantOrigin, mapDoc.Accounts["a1"].Account["workspace_backend_origin"])
+	}
+	if mapDoc.Accounts["a2"].Account["workspace_backend_origin"] != "https://eu.example.com" {
+		t.Fatalf("explicit origin overwritten: %v", mapDoc.Accounts["a2"].Account["workspace_backend_origin"])
+	}
+}
+
+func TestHealthAndPersistentServiceDir(t *testing.T) {
+	// 1. /aa/health requires Bearer key and reports live connection state.
+	b := newBridge()
+	srv := httptest.NewServer(b)
+	defer srv.Close()
+
+	unauth, err := http.Get(srv.URL + "/aa/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != 403 {
+		t.Fatalf("expected 403 without auth, got %d", unauth.StatusCode)
+	}
+
+	req, _ := http.NewRequest("GET", srv.URL+"/aa/health", nil)
+	req.Header.Set("Authorization", "Bearer "+b.key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h struct {
+		OK              bool   `json:"ok"`
+		Version         string `json:"version"`
+		HostConnected   bool   `json:"host_connected"`
+		AdapterAttached bool   `json:"adapter_attached"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !h.OK || h.Version != bridgeVersion || h.HostConnected || h.AdapterAttached {
+		t.Fatalf("unexpected health payload: %+v", h)
+	}
+
+	// 2. --service-dir persists port/prefix/key across restarts and cleans up service.json on SIGTERM.
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "codex-bridge")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	verOut, err := exec.Command(bin, "--version").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(verOut)) != bridgeVersion {
+		t.Fatalf("--version mismatch: %q (%v)", string(verOut), err)
+	}
+
+	serviceDir := filepath.Join(tmp, "svc")
+	startService := func() (*exec.Cmd, serviceDescriptor) {
+		cmd := exec.Command(bin, "--service-dir", serviceDir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var desc serviceDescriptor
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(filepath.Join(serviceDir, "service.json")); err == nil {
+				if json.Unmarshal(raw, &desc) == nil && desc.Port > 0 && desc.PID == cmd.Process.Pid {
+					return cmd, desc
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for service.json")
+		return nil, desc
+	}
+
+	cmd1, desc1 := startService()
+	// Verify /aa/health on the live daemon.
+	hReq, _ := http.NewRequest("GET", "http://127.0.0.1:"+strconv.Itoa(desc1.Port)+"/aa/health", nil)
+	hReq.Header.Set("Authorization", "Bearer "+desc1.Key)
+	hRes, err := http.DefaultClient.Do(hReq)
+	if err != nil || hRes.StatusCode != 200 {
+		t.Fatalf("daemon health check failed: %v %v", err, hRes)
+	}
+	hRes.Body.Close()
+
+	_ = cmd1.Process.Signal(syscall.SIGTERM)
+	if err := cmd1.Wait(); err != nil {
+		t.Fatalf("daemon1 exit error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(serviceDir, "service.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected service.json removed on clean SIGTERM, got %v", err)
+	}
+
+	// Second launch must keep the exact same port, key, and chatgptBaseUrl!
+	cmd2, desc2 := startService()
+	defer func() {
+		_ = cmd2.Process.Signal(syscall.SIGTERM)
+		_ = cmd2.Wait()
+	}()
+	if desc2.Port != desc1.Port || desc2.Key != desc1.Key || desc2.ChatgptBaseURL != desc1.ChatgptBaseURL {
+		t.Fatalf("persistent service rotated identity across restart: first=%+v second=%+v", desc1, desc2)
 	}
 }

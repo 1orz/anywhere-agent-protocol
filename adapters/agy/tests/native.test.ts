@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { installedVersion } from "../src/native/version.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -1262,4 +1262,277 @@ test("legacy models without configOptions still create a model picker", async t 
     availableModels: [{ modelId: "m1", name: "One" }, { modelId: "m2", name: "Two" }] } }));
   const { session } = await adapter.createSession({}, {});
   assert.equal(session.selections.find(s => s.id === "model")?.value, "m2");
+});
+
+test("CLEARED compacted steps are treated as terminal idle and gitFolder.folderUri matches existing projects", async () => {
+  const { readView } = await import("../src/native/handoff.js");
+  const { projectFor, projectSteps } = await import("../src/native/trajectory.js");
+  const fakeBackend = {
+    id: "fake",
+    kind: "managed" as const,
+    async call(method: string) {
+      if (method === "GetConversationMetadata") return { trajectoryId: "t1", metadata: { projectId: "p-git" } };
+      if (method === "GetCascadeTrajectory") {
+        return {
+          status: "CASCADE_RUN_STATUS_IDLE",
+          trajectory: {
+            trajectoryId: "t1",
+            cascadeId: "c1",
+            steps: [
+              { type: "CORTEX_STEP_TYPE_USER_INPUT", status: "CORTEX_STEP_STATUS_CLEARED", userInput: { items: [{ text: "hi" }] } },
+              { type: "CORTEX_STEP_TYPE_GENERIC", status: "CORTEX_STEP_STATUS_CLEARED" },
+              { type: "CORTEX_STEP_TYPE_CHECKPOINT", status: "CORTEX_STEP_STATUS_CLEARED", checkpoint: { sessionSummary: "compacted" } },
+              { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: "CORTEX_STEP_STATUS_DONE", plannerResponse: { response: "ok" } },
+            ],
+          },
+        };
+      }
+      if (method === "ListProjects") return { projectIds: ["outside-of-project", "p-git"] };
+      if (method === "ReadProjects") {
+        return {
+          projects: [
+            {
+              id: "p-git",
+              archived: false,
+              projectResources: {
+                resources: [{ gitFolder: { folderUri: "file:///tmp/my-git-repo" } }],
+              },
+            },
+          ],
+          failedIds: [],
+        };
+      }
+      if (method === "CreateProject") throw new Error("should not create duplicate project for gitFolder");
+      return {};
+    },
+    async *stream() {},
+    async close() {},
+  };
+
+  const view = await readView(fakeBackend, "c1");
+  assert.equal(view.idle, true);
+
+  const emitted: Payload[] = [];
+  projectSteps("c1", view, { steps: [], approvals: new Map() }, fakeBackend, (u) => emitted.push(u), async () => ({}));
+  const toolUpdate = emitted.find((u) => u.sessionUpdate === "tool_call");
+  assert.equal(toolUpdate?.status, "completed");
+  const cpUpdate = emitted.find((u) => u.sessionUpdate === "checkpoint");
+  assert.equal(cpUpdate?.status, "completed");
+
+  const matched = await projectFor(fakeBackend, "/tmp/my-git-repo");
+  assert.equal(matched, "p-git");
+});
+
+test("installedVersion reads virtual app.asar directory (Electron) and macOS Info.plist fallback", async () => {
+  const { installedVersion } = await import("../src/native/version.js");
+  const base = await mkdtemp(join(tmpdir(), "agy-version-test-"));
+  try {
+    // 1. Electron exposes app.asar as a virtual directory containing package.json
+    const electronBundle = join(base, "Electron.app", "Contents");
+    const electronExec = join(electronBundle, "Resources", "bin", "language_server");
+    await mkdir(join(electronBundle, "Resources", "app.asar"), { recursive: true });
+    await writeFile(join(electronBundle, "Resources", "app.asar", "package.json"), JSON.stringify({ version: "2.40.0" }));
+    assert.equal(await installedVersion(electronExec), "2.40.0");
+
+    // 2. macOS Info.plist fallback when neither app/package.json nor app.asar is readable
+    const plistBundle = join(base, "PlistOnly.app", "Contents");
+    const plistExec = join(plistBundle, "Resources", "bin", "language_server");
+    await mkdir(join(plistBundle, "Resources", "bin"), { recursive: true });
+    await writeFile(
+      join(plistBundle, "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>2.41.3</string></dict></plist>`,
+    );
+    assert.equal(await installedVersion(plistExec), "2.41.3");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("native models sort thought_level options monotonically from weak to strong in both families() and setup()", async () => {
+  const { families, setup } = await import("../src/native/models.js");
+  const entries = [
+    { modelId: "gemini-4-neon-high", name: "Gemini Neon (High)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "high", effortName: "High" },
+    { modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (Extra)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "xhigh", effortName: "Extra" },
+    { modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "medium", effortName: "Medium" },
+    { modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)", family: "gemini-4-neon", familyName: "Gemini Neon", effort: "low", effortName: "Low" },
+  ];
+  const groups = families(entries, "gemini-4-neon-high");
+  assert.deepEqual(groups[0]?.thoughtLevels, ["low", "medium", "high", "xhigh"]);
+  assert.equal(groups[0]?.defaultThoughtLevel, "high");
+
+  const res = setup("c1", { currentModelId: "gemini-4-neon-high", defaultModelId: "gemini-4-neon-high", availableModels: entries });
+  const thoughtOpt = res.configOptions?.find((o) => o.id === "thought_level");
+  assert.equal(thoughtOpt?.currentValue, "high");
+  assert.deepEqual(
+    thoughtOpt?.options?.map((o) => ("value" in o ? o.value : "")),
+    ["low", "medium", "high", "xhigh"],
+  );
+
+  // Even stale cached families with unsorted thoughtLevels are sorted by buildPreSessionSelections.
+  const { buildPreSessionSelections } = await import("../src/mapper.js");
+  const pre = buildPreSessionSelections(
+    [{ id: "gemini-4-neon", name: "Gemini Neon", thoughtLevels: ["high", "xhigh", "medium", "low"], defaultThoughtLevel: "high" }],
+    [],
+  );
+  const preThought = pre.find((s) => s.id === "thought_level");
+  assert.equal(preThought?.value, "high");
+  assert.deepEqual(
+    preThought?.options?.map((o) => o.value),
+    ["low", "medium", "high", "xhigh"],
+  );
+});
+
+test("native modeSelection uses canonical DEFAULT_AGY_MODES order/labels/descriptions and native/summaries drops empty 0-step placeholders and children", async (t) => {
+  const { modeSelection } = await import("../src/native/mode.js");
+  const { NativeRuntime } = await import("../src/native/runtime.js");
+
+  const full = modeSelection("turbo", ["default", "request-review", "auto", "turbo"]);
+  assert.equal(full.label, "Local Permissions");
+  assert.equal(full.value, "turbo");
+  assert.deepEqual(
+    full.options?.map((o) => [o.value, o.label, Boolean(o.description)]),
+    [
+      ["request-review", "Request Review", true],
+      ["default", "Default", true],
+      ["auto", "Auto", true],
+      ["turbo", "Turbo", true],
+    ],
+  );
+
+  // Verify native/summaries drops empty 0-step untitled placeholders and child subagent trajectories.
+  const dir = await mkdtemp(join(tmpdir(), "agy-summaries-filter-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = new FakeBackend("desktop", "d-filter");
+  const adapter = await AgyAgentAdapter.connect({
+    geminiDir: dir,
+    transport: "native",
+    native: { desktop: async () => fake, desktopRunning: async () => true, managed: async () => fake },
+  });
+  t.after(() => adapter.close());
+  const worker = await adapter["pool"].ensureWorker(adapter.createAppDataDir);
+  const rpc = worker.rpc;
+  assert.ok(rpc instanceof NativeRuntime);
+  adapter["handleWorkerNotification"](worker, "native/summaries", {
+    sessions: rpc["summaries"]({
+      "empty-placeholder": {
+        trajectoryId: "t1",
+        status: "CASCADE_RUN_STATUS_IDLE",
+        createdTime: "2026-11-23T07:43:17Z",
+        workspaces: [{ workspaceFolderAbsoluteUri: "file:///tmp/ws" }],
+      },
+      "child-subagent": {
+        trajectoryId: "t2",
+        summary: "Subagent task",
+        stepCount: 4,
+        trajectoryMetadata: { rootConversationId: "real-parent" },
+      },
+      "real-parent": {
+        trajectoryId: "t3",
+        summary: "Real conversation",
+        stepCount: 3,
+        lastModifiedTime: "2026-12-19T12:00:00Z",
+      },
+    }, true),
+  });
+  const listed = adapter["engine"].listSessions({}).filter((s) => adapter["isListedAndVisible"](s.id));
+  assert.deepEqual(listed.map((s) => s.id), ["real-parent"]);
+});
+
+test("readView recovers truncated or huge trajectories via GetCascadeTrajectorySteps and throws when 0 steps survive", async () => {
+  const { readView } = await import("../src/native/handoff.js");
+  const tailSteps = [
+    { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: done, plannerResponse: { response: "orphan" } },
+    { type: "CORTEX_STEP_TYPE_USER_INPUT", status: done, userInput: { items: [{ text: "recent turn" }] } },
+    { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: done, plannerResponse: { response: "recent reply" } },
+  ];
+  const calls: string[] = [];
+  const hugeBackend: Backend = {
+    id: "huge-1",
+    kind: "managed",
+    supportsStepPages: true,
+    async call(method, body = {}) {
+      calls.push(method);
+      if (method === "GetConversationMetadata") return { trajectoryId: "track-huge", numSteps: 5000, metadata: { projectId: "p1" } };
+      if (method === "GetCascadeTrajectorySteps") {
+        assert.equal(body.cascadeId, "s-huge");
+        assert.equal(body.trajectoryVerbosity, "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI");
+        return { steps: tailSteps };
+      }
+      throw new Error("unexpected call: " + method);
+    },
+    async *stream() {},
+    async close() {},
+  };
+  const view = await readView(hugeBackend, "s-huge");
+  assert.equal(calls.includes("GetCascadeTrajectory"), false, "huge trajectories should skip full GetCascadeTrajectory");
+  assert.equal(view.steps.length, 5000);
+  // Leading orphan step before first userInput is trimmed so the tail window starts cleanly on a user turn.
+  assert.equal(view.startIndex, 3501);
+  assert.equal(view.steps[3500], undefined);
+  assert.equal(view.steps[3501]?.userInput?.items?.[0]?.text, "recent turn");
+
+  // If GetCascadeTrajectory returns 0 steps despite numTotalSteps > 0 and recovery fails, fail loudly for transcript fallback.
+  const emptyTruncated: Backend = {
+    id: "trunc-0",
+    kind: "managed",
+    supportsStepPages: false,
+    async call(method) {
+      if (method === "GetConversationMetadata") return { trajectoryId: "track-trunc", numSteps: 400, metadata: { projectId: "p1" } };
+      if (method === "GetCascadeTrajectory") return { status: "CASCADE_RUN_STATUS_IDLE", numTotalSteps: 400, trajectory: { trajectoryId: "track-trunc", cascadeId: "s-trunc", steps: [] } };
+      throw new Error("unsupported");
+    },
+    async *stream() {},
+    async close() {},
+  };
+  await assert.rejects(readView(emptyTruncated, "s-trunc"), /truncated/i);
+});
+
+test("native generic tool steps format stepRenderInfo cleanly and large replays backfill older diffs/checkpoints asynchronously", async () => {
+  const { toolDetails } = await import("../src/native/tools.js");
+  const edited = toolDetails({
+    type: "CORTEX_STEP_TYPE_GENERIC",
+    status: done,
+    generic: {
+      result: {
+        stepRenderInfo: {
+          titlePrefix: "Edited",
+          icon: "edit",
+          titleParts: [
+            { fileDiff: { uri: "file:///tmp/demo.ts", diffStats: { additions: 5, deletions: 2 } } },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(edited.kind, "edit");
+  assert.equal(edited.title, "Edited demo.ts (+5 -2)");
+  assert.deepEqual(edited.locations, [{ path: "/tmp/demo.ts" }]);
+
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: { description: "Edit file" } };
+    first.edits = true;
+    first.steps = [];
+    // Build 7 user turns, each with 3 codeAction edits (21 edits total > SYNC_DIFF_LIMIT=16, 6 revert boundaries > 4).
+    for (let t = 0; t < 7; t++) {
+      first.steps.push(prompt, edit, edit, edit, response);
+    }
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snap = await until(adapter, "idle");
+    assert.equal(snap.turns.length, 7);
+    // Latest 4 revert boundaries (turns 2,3,4,5) are marked synchronously right away.
+    assert.equal(snap.turns[5]?.checkpoint?.files_restorable, true);
+    // Wait briefly for background backfill to populate the earliest turns too without creating extra turns.
+    let backfilled = snap;
+    for (let i = 0; i < 40; i++) {
+      backfilled = await adapter.getSnapshot(sid, {});
+      if (backfilled.turns[0]?.checkpoint?.files_restorable && backfilled.turns[0]?.items.some((it) => it.type === "tool" && (it.diffs?.length ?? 0) > 0)) {
+        break;
+      }
+      await wait(25);
+    }
+    assert.equal(backfilled.turns.length, 7);
+    assert.equal(backfilled.turns[0]?.checkpoint?.files_restorable, true);
+    assert.ok(backfilled.turns[0]?.items.some((it) => it.type === "tool" && (it.diffs?.length ?? 0) > 0));
+  });
 });

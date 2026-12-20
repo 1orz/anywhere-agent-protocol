@@ -5,6 +5,17 @@ import type { Payload } from "./connect.js";
 type Catalog = NonNullable<AgySessionSetupResult["models"]>;
 type Entry = NonNullable<Catalog["availableModels"]>[number];
 
+const EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function effortRank(level: string): number {
+  const idx = EFFORT_ORDER.indexOf(level.toLowerCase() as (typeof EFFORT_ORDER)[number]);
+  return idx === -1 ? EFFORT_ORDER.length : idx;
+}
+
+function sortEfforts(levels: string[]): string[] {
+  return levels.sort((a, b) => effortRank(a) - effortRank(b));
+}
+
 export function modelEntries(data: Payload): Entry[] {
   const bySlug = new Map<string, Partial<Entry>>();
   for (const [family, group] of Object.entries<Payload>(data.groupedModels ?? {})) {
@@ -37,6 +48,9 @@ export function families(entries: readonly Entry[], preferred?: string): AgyMode
       if (preferred === entry.modelId) group.defaultThoughtLevel = entry.effort;
     }
     groups.set(id, group);
+  }
+  for (const group of groups.values()) {
+    sortEfforts(group.thoughtLevels);
   }
   return [...groups.values()];
 }
@@ -84,6 +98,7 @@ export function setup(id: string, catalog: Catalog): AgySessionSetupResult {
   if (current?.family && current.effort) configOptions.push({
     id: "thought_level", category: "thought_level", name: "Thinking Level", type: "select", currentValue: current.effort,
     options: entries.filter(e => e.family === current.family && e.effort)
+      .sort((a, b) => effortRank(a.effort!) - effortRank(b.effort!))
       .map(e => ({ value: e.effort!, name: e.effortName ?? e.effort!, description: e.description })),
   });
   return { sessionId: id, models: catalog, configOptions, mimeTypes: current?.mimeTypes };

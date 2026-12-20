@@ -4,7 +4,7 @@ export const service = "/exa.language_server_pb.LanguageServerService/";
 export const unary = [
   "FetchAdminControls", "GetAuthStatus", "GetUserStatus", "GetRevertPreview", "RevertToCascadeStep", "GetTurnDiff",
   "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
-  "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory",
+  "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory", "GetCascadeTrajectorySteps",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
   "DeleteAgentMessage", "DeleteCascadeTrajectory", "ForkConversation", "UpdateConversationAnnotations", "HandleCascadeUserInteraction", "CancelCascadeInvocation",
 ] as const;
@@ -16,6 +16,7 @@ export interface Backend {
   readonly supportsPolicy?: boolean;
   readonly supportsQueue?: boolean;
   readonly supportsRevert?: boolean;
+  readonly supportsStepPages?: boolean;
   readonly exited?: boolean;
   readonly kind: "managed" | "desktop";
   call(method: Method, body?: Payload, signal?: AbortSignal): Promise<Payload>;
@@ -23,7 +24,7 @@ export interface Backend {
   close(): Promise<void>;
 }
 export type Address = { port: number; hostname: string; csrf: string } | { socketPath: string; key: string };
-const limit = 64 << 20;
+const limit = 256 << 20;
 
 export function frame(body: Payload): Buffer {
   const data = Buffer.from(JSON.stringify(body));

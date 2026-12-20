@@ -3,11 +3,21 @@ import { CODEX_MODES, type CodexCatalog } from "./mapper.js";
 
 type Model = CodexCatalog["models"][number];
 
+const EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function sortEfforts(efforts: string[]): string[] {
+  return [...efforts].sort((a, b) => {
+    const ai = EFFORT_ORDER.indexOf(a.toLowerCase() as (typeof EFFORT_ORDER)[number]);
+    const bi = EFFORT_ORDER.indexOf(b.toLowerCase() as (typeof EFFORT_ORDER)[number]);
+    return (ai === -1 ? EFFORT_ORDER.length : ai) - (bi === -1 ? EFFORT_ORDER.length : bi);
+  });
+}
+
 export function normalizeModels(rows: any[], config: Record<string, unknown> = {}) {
   const preferred = rows.find(m => m.id === config.model || (config.model && m.model === config.model))
     ?? rows.find(m => m.isDefault) ?? rows[0];
   const models: Model[] = rows.map(m => {
-    const efforts: string[] = (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort);
+    const efforts: string[] = sortEfforts((m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort));
     const configured = config.model_reasoning_effort;
     const effort = m === preferred && typeof configured === "string" && efforts.includes(configured)
       ? configured : m.defaultReasoningEffort;

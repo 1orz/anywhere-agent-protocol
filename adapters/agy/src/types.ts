@@ -190,6 +190,8 @@ export interface AgyInitializeResult {
 export interface AgySessionListEntry {
   nativeMode?: import("./store.js").AgyPermissionPreset;
   archived?: boolean;
+  stepCount?: number;
+  isChild?: boolean;
   sessionId: string;
   cwd?: string;
   title?: string | null;

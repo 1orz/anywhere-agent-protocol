@@ -1,59 +1,261 @@
 import { AapError } from "@anywhere-labs/aap";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Backend, Payload } from "./connect.js";
+
+const PROD_UI_VERBOSITY = "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI";
+const HUGE_TRAJECTORY_THRESHOLD = 4000;
+const TAIL_STEP_WINDOW = 1500;
+const MAX_TAIL_STEP_WINDOW = 3500;
+const MIN_TAIL_USER_TURNS = 6;
+const TERMINAL_STEP_RE = /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/;
 
 export type RecordView = {
   project: string;
   track: string;
   idle: boolean;
   steps: Payload[];
+  /** First populated index in `steps` when older steps were omitted for a huge trajectory. */
+  startIndex?: number;
   context?: Payload;
 };
 
+function isTerminalStep(step: Payload | undefined): boolean {
+  return !step || TERMINAL_STEP_RE.test(step.status);
+}
+
+function buildWindowedSteps(totalSteps: number, offset: number, slice: Payload[]): { steps: Payload[]; startIndex: number } {
+  let trim = 0;
+  if (offset > 0) {
+    const firstUser = slice.findIndex(step => Boolean(step?.userInput));
+    if (firstUser > 0) trim = firstUser;
+  }
+  const startIndex = offset + trim;
+  const steps = new Array<Payload>(Math.max(totalSteps, offset + slice.length));
+  for (let i = trim; i < slice.length; i++) {
+    steps[offset + i] = slice[i]!;
+  }
+  return { steps, startIndex };
+}
+
+async function readTailFromStream(
+  backend: Backend,
+  id: string,
+  track: string,
+  totalSteps: number,
+  offset: number,
+  signal?: AbortSignal,
+): Promise<{ steps: Payload[]; startIndex: number; idle: boolean; context?: Payload } | undefined> {
+  const ctrl = new AbortController();
+  const timeout = AbortSignal.timeout(8000);
+  const combined = signal ? AbortSignal.any([signal, ctrl.signal, timeout]) : AbortSignal.any([ctrl.signal, timeout]);
+  try {
+    for await (const frame of backend.stream("StreamAgentStateUpdates", {
+      conversationId: id,
+      subscriberId: randomUUID(),
+      trajectoryVerbosity: PROD_UI_VERBOSITY,
+      initialStepsPageBounds: { startIndex: offset, endIndex: totalSteps + 100 },
+      initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
+      initialExecutorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
+    }, combined)) {
+      const update = frame.update;
+      if (!update) continue;
+      if (update.conversationId && update.conversationId !== id) continue;
+      if (update.trajectoryId && update.trajectoryId !== track) return undefined;
+      const su = update.mainTrajectoryUpdate?.stepsUpdate;
+      const total = Number(su?.totalLength ?? totalSteps);
+      const indices: number[] = Array.isArray(su?.indices) ? su.indices : [];
+      const values: Payload[] = Array.isArray(su?.steps) ? su.steps : [];
+      if (!values.length) return undefined;
+      const ordered = indices.length === values.length
+        ? indices.map((idx, i) => [idx, values[i]!] as const).sort((a, b) => a[0] - b[0])
+        : values.map((step, i) => [offset + i, step] as const);
+      let firstPos = 0;
+      if (ordered[0]![0] > 0) {
+        const firstUser = ordered.findIndex(([, step]) => Boolean(step?.userInput));
+        if (firstUser > 0) firstPos = firstUser;
+      }
+      const startIndex = ordered[firstPos]![0];
+      const steps = new Array<Payload>(Math.max(total, ordered.at(-1)![0] + 1));
+      for (let i = firstPos; i < ordered.length; i++) {
+        const [idx, step] = ordered[i]!;
+        steps[idx] = step;
+      }
+      const idle = (update.fullyIdle || update.status === "CASCADE_RUN_STATUS_IDLE") &&
+        ordered.every(([, step]) => isTerminalStep(step));
+      return {
+        steps,
+        startIndex,
+        idle,
+        context: update.contextWindowUsage,
+      };
+    }
+  } catch {
+    signal?.throwIfAborted();
+  } finally {
+    ctrl.abort();
+  }
+  return undefined;
+}
+
+async function readTailSteps(
+  backend: Backend,
+  id: string,
+  track: string,
+  totalSteps: number,
+  signal?: AbortSignal,
+): Promise<{ steps: Payload[]; startIndex: number; idle?: boolean; context?: Payload } | undefined> {
+  const initialOffset = Math.max(0, totalSteps - TAIL_STEP_WINDOW);
+  if (backend.supportsStepPages !== false) {
+    try {
+      let offset = initialOffset;
+      let res = await backend.call("GetCascadeTrajectorySteps", {
+        cascadeId: id,
+        stepOffset: offset,
+        trajectoryVerbosity: PROD_UI_VERBOSITY,
+      }, signal);
+      let slice: Payload[] = Array.isArray(res?.steps) ? res.steps : [];
+      if (slice.length > 0 && offset > 0) {
+        const userCount = slice.filter(step => Boolean(step?.userInput)).length;
+        if (userCount < MIN_TAIL_USER_TURNS) {
+          const widerOffset = Math.max(0, totalSteps - MAX_TAIL_STEP_WINDOW);
+          if (widerOffset < offset) {
+            const wider = await backend.call("GetCascadeTrajectorySteps", {
+              cascadeId: id,
+              stepOffset: widerOffset,
+              trajectoryVerbosity: PROD_UI_VERBOSITY,
+            }, signal).catch(() => undefined);
+            if (Array.isArray(wider?.steps) && wider.steps.length > slice.length) {
+              offset = widerOffset;
+              slice = wider.steps;
+            }
+          }
+        }
+      }
+      if (slice.length > 0) {
+        const { steps, startIndex } = buildWindowedSteps(totalSteps, offset, slice);
+        const idle = slice.every(step => isTerminalStep(step));
+        return { steps, startIndex, idle };
+      }
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+  return readTailFromStream(backend, id, track, totalSteps, initialOffset, signal);
+}
+
 export async function readView(backend: Backend, id: string, signal?: AbortSignal): Promise<RecordView> {
   const meta = await backend.call("GetConversationMetadata", { conversationId: id }, signal);
-  const snapshot = await backend.call("GetCascadeTrajectory", { cascadeId: id }, signal);
   const track = meta.trajectoryId;
+  const project = meta.metadata?.projectId;
+  const metaTotal = Number(meta.numSteps ?? 0);
+  if (!track) {
+    throw new AapError("busy", "Cannot verify the Antigravity trajectory");
+  }
+
+  // Huge trajectories (>4k steps) can blow past language_server's GetCascadeTrajectory
+  // payload budget because generatorMetadata/executorMetadatas consume >100 MB, causing
+  // `trajectory.steps` to be truncated to a handful of old steps or even 0 steps.
+  if (Number.isSafeInteger(metaTotal) && metaTotal > HUGE_TRAJECTORY_THRESHOLD) {
+    const tail = await readTailSteps(backend, id, track, metaTotal, signal);
+    if (tail) {
+      return {
+        project,
+        track,
+        steps: tail.steps,
+        ...(tail.startIndex > 0 ? { startIndex: tail.startIndex } : {}),
+        ...(tail.context ? { context: tail.context } : {}),
+        idle: tail.idle ?? true,
+      };
+    }
+  }
+
+  let snapshot: Payload;
+  try {
+    snapshot = await backend.call("GetCascadeTrajectory", {
+      cascadeId: id,
+      trajectoryVerbosity: PROD_UI_VERBOSITY,
+    }, signal);
+  } catch (err) {
+    signal?.throwIfAborted();
+    snapshot = await backend.call("GetCascadeTrajectory", { cascadeId: id }, signal).catch(() => {
+      throw err;
+    });
+  }
   const trajectory = snapshot.trajectory;
-  if (!track || (trajectory?.trajectoryId && trajectory.trajectoryId !== track) ||
+  if ((trajectory?.trajectoryId && trajectory.trajectoryId !== track) ||
       (trajectory?.cascadeId && trajectory.cascadeId !== id) || !trajectory) {
     throw new AapError("busy", "Cannot verify the Antigravity trajectory");
   }
   const steps: Payload[] = trajectory.steps ?? [];
+  const totalSteps = Math.max(metaTotal, Number(snapshot.numTotalSteps ?? 0));
+  const context = trajectory.generatorMetadata?.at(-1)?.chatModel?.chatStartMetadata?.contextWindowMetadata;
+  const statusIdle = snapshot.status === "CASCADE_RUN_STATUS_IDLE";
+
+  if (Number.isSafeInteger(totalSteps) && totalSteps > steps.length) {
+    const tail = await readTailSteps(backend, id, track, totalSteps, signal);
+    if (tail) {
+      return {
+        project,
+        track,
+        steps: tail.steps,
+        ...(tail.startIndex > 0 ? { startIndex: tail.startIndex } : {}),
+        context: tail.context ?? context,
+        idle: (tail.idle ?? true) && (statusIdle || tail.idle !== undefined),
+      };
+    }
+    if (steps.length === 0) {
+      throw new AapError("busy", "Antigravity trajectory was truncated before any steps could be read");
+    }
+  }
+
   return {
-    project: meta.metadata?.projectId, track, steps,
-    context: trajectory.generatorMetadata?.at(-1)?.chatModel?.chatStartMetadata?.contextWindowMetadata,
-    idle: snapshot.status === "CASCADE_RUN_STATUS_IDLE" &&
-      steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(step.status)),
+    project, track, steps,
+    context,
+    idle: statusIdle && steps.every(step => isTerminalStep(step)),
   };
 }
 
 function fingerprint(view: RecordView) {
   const { project, track, idle } = view;
+  const start = view.startIndex ?? 0;
+  const total = view.steps.length;
   const steps: Array<{ type: string; digest?: string }> = [];
-  let onlyText = true;
-  for (const step of view.steps) {
+  let onlyText = start === 0;
+  for (let i = start; i < total; i++) {
+    const step = view.steps[i];
+    if (!step) continue;
     // Ignore volatile server timestamps and signatures, never terminal state or tool results.
     const { type, status, userInput, plannerResponse, metadata, customExtensions, ...tool } = step;
     onlyText &&= /_(USER_INPUT|PLANNER_RESPONSE|SYSTEM_MESSAGE)$/.test(type);
     if (onlyText && type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" && status === "CORTEX_STEP_STATUS_DONE" &&
         tool.systemMessage?.message?.includes("All your background tasks have been stopped due to server restart.")) continue;
-    const terminal = /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(status);
+    const terminal = TERMINAL_STEP_RE.test(status);
     const digest = terminal ? createHash("sha256").update(JSON.stringify([
       type, status, userInput?.items, userInput?.userResponse, userInput?.images, userInput?.media,
       plannerResponse?.response, plannerResponse?.modifiedResponse, plannerResponse?.toolCalls, tool,
     ])).digest("hex") : undefined;
     steps.push({ type, digest });
   }
-  return { project, track, idle, steps };
+  return { project, track, idle, start, total, steps };
 }
 
 type Saved = ReturnType<typeof fingerprint>;
 function extendsHistory(saved: Saved, next: Saved) {
-  return !!saved.project && saved.project === next.project && saved.track === next.track &&
-    saved.steps.every((step, i) => step.type === next.steps[i]?.type &&
+  if (!saved.project || saved.project !== next.project || saved.track !== next.track || next.total < saved.total) {
+    return false;
+  }
+  if (saved.start === next.start) {
+    return saved.steps.every((step, i) => step.type === next.steps[i]?.type &&
       (!step.digest || step.digest === next.steps[i]?.digest));
+  }
+  if (next.start > saved.start) {
+    const shift = next.start - saved.start;
+    if (shift >= saved.steps.length) return true;
+    return saved.steps.slice(shift).every((step, i) => step.type === next.steps[i]?.type &&
+      (!step.digest || step.digest === next.steps[i]?.digest));
+  }
+  return false;
 }
 
 interface Owner {

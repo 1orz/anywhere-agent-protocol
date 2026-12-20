@@ -35,7 +35,7 @@ export async function projectFor(server: Backend, cwd: string, signal?: AbortSig
   const target = canonicalFolder(cwd);
   const matches = (projects as Payload[]).filter(project => !project.archived &&
     project.projectResources?.resources?.some((resource: Payload) => {
-      const folder = localFolder(resource.folderUri);
+      const folder = localFolder(resource.folderUri ?? resource.gitFolder?.folderUri);
       return folder && canonicalFolder(folder) === target;
     }));
   if (matches.length === 1) return matches[0]!.id;
@@ -108,7 +108,20 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       state.approvals.delete(index);
     }
   }
-  for (const [index, step] of indices ? indices.map(i => [i, view.steps[i]!] as const) : view.steps.entries()) {
+  const startIndex = view.startIndex ?? 0;
+  const targets: Array<readonly [number, Payload]> = [];
+  if (indices) {
+    for (const i of indices) {
+      const step = view.steps[i];
+      if (step) targets.push([i, step]);
+    }
+  } else {
+    for (let i = startIndex; i < view.steps.length; i++) {
+      const step = view.steps[i];
+      if (step) targets.push([i, step]);
+    }
+  }
+  for (const [index, step] of targets) {
     const prev = state.steps[index];
     const messageId = view.track + ":" + index;
     const chunk = (sessionUpdate: string, text: string) => {
@@ -138,16 +151,16 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       if (!isDeepStrictEqual(prev?.checkpoint, step.checkpoint) || prev?.status !== step.status) {
         let tokensAfter: number | undefined;
         for (let i = index; i < view.steps.length; i++) {
-          const candidate = view.steps[i]!;
-          if (!candidate.metadata?.modelUsage) continue;
+          const candidate = view.steps[i];
+          if (!candidate?.metadata?.modelUsage) continue;
           tokensAfter = usage([candidate])?.used;
           if (tokensAfter) break;
         }
         emit({ sessionUpdate: "checkpoint", messageId,
-          status: step.status.endsWith("_DONE") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
+          status: step.status.endsWith("_DONE") || step.status.endsWith("_CLEARED") ? "completed" : step.status.endsWith("_CANCELED") ? "cancelled" :
             step.status.endsWith("_ERROR") ? "failed" : "running",
           summary: step.checkpoint?.sessionSummary || step.checkpoint?.userIntent,
-          tokensBefore: usage(view.steps.slice(0, index))?.used,
+          tokensBefore: usage(view.steps.slice(startIndex, index))?.used,
           tokensAfter,
         });
       }
@@ -174,7 +187,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       const waiting = step.status?.endsWith("_WAITING");
       const tool = {
         toolCallId: messageId, ...toolDetails(step, state.diffs?.get(index)),
-        status: waiting ? "pending" : /_(DONE|SKIPPED)$/.test(step.status) ? "completed" :
+        status: waiting ? "pending" : /_(DONE|SKIPPED|CLEARED)$/.test(step.status) ? "completed" :
           /_(ERROR|CANCELED)$/.test(step.status) ? "failed" : "in_progress",
       };
       if (!isDeepStrictEqual(prev, step)) {
@@ -213,8 +226,8 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
     for (const i of indices) state.steps[i] = view.steps[i]!;
     return;
   }
-  const next = usage(view.steps);
-  if (next && !isDeepStrictEqual(next, usage(state.steps))) {
+  const next = usage(view.steps, startIndex);
+  if (next && !isDeepStrictEqual(next, usage(state.steps, startIndex))) {
     emit({ ...next, size: Number(view.context?.maxContextTokens) || undefined,
       used: Number(view.context?.estimatedTokensUsed) || next.used });
   }

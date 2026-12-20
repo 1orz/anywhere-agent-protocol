@@ -28,15 +28,28 @@ export async function* followSteps(server: Backend, id: string, initial: RecordV
     const ctrl = new AbortController();
     try {
       let first = true;
+      const startIndex = view.startIndex ?? 0;
+      const req: Payload = {
+        conversationId: id,
+        subscriberId: randomUUID(),
+        trajectoryVerbosity: "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI",
+        ...(startIndex > 0
+          ? {
+              initialStepsPageBounds: { startIndex, endIndex: Math.max(view.steps.length, startIndex) + 1000 },
+              initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
+              initialExecutorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
+            }
+          : {}),
+      };
       for await (const { update } of server.stream("StreamAgentStateUpdates",
-        { conversationId: id, subscriberId: randomUUID() }, AbortSignal.any([signal, ctrl.signal]))) {
+        req, AbortSignal.any([signal, ctrl.signal]))) {
         signal.throwIfAborted();
         if (!update) continue;
         if (update.conversationId !== id || update.trajectoryId !== view.track) throw Error("Trajectory changed");
         const patch = update.mainTrajectoryUpdate?.stepsUpdate;
         const indices = patch ? patchList(view.steps, patch, "steps") : [];
         const idle = (update.fullyIdle || update.status === "CASCADE_RUN_STATUS_IDLE") &&
-          view.steps.every(step => /_(DONE|ERROR|CANCELED|SKIPPED)$/.test(step.status));
+          view.steps.every(step => !step || /_(DONE|ERROR|CANCELED|SKIPPED|CLEARED)$/.test(step.status));
         onEvent?.(update, first);
         first = false;
         delay = 200;

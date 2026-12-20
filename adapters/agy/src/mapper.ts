@@ -61,6 +61,17 @@ const VALID_TOOL_KINDS = new Set<ToolKind>([
   "other",
 ]);
 
+const THOUGHT_LEVEL_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function thoughtLevelRank(value: string): number {
+  const idx = THOUGHT_LEVEL_ORDER.indexOf(value.toLowerCase() as (typeof THOUGHT_LEVEL_ORDER)[number]);
+  return idx === -1 ? THOUGHT_LEVEL_ORDER.length : idx;
+}
+
+function sortThoughtLevels(levels: readonly string[]): string[] {
+  return [...levels].sort((a, b) => thoughtLevelRank(a) - thoughtLevelRank(b));
+}
+
 const THOUGHT_LEVEL_LABELS: Record<string, string> = {
   low: "Low",
   medium: "Medium",
@@ -587,17 +598,18 @@ export function buildFallbackConfigOptions(
 
   const result: AgySessionConfigOption[] = [modelOpt];
   if (selectedFamily.thoughtLevels.length > 0) {
+    const orderedLevels = sortThoughtLevels(selectedFamily.thoughtLevels);
     const level =
-      parsed.thought_level && selectedFamily.thoughtLevels.includes(parsed.thought_level)
+      parsed.thought_level && orderedLevels.includes(parsed.thought_level)
         ? parsed.thought_level
-        : selectedFamily.defaultThoughtLevel ?? selectedFamily.thoughtLevels[0]!;
+        : selectedFamily.defaultThoughtLevel ?? orderedLevels[0]!;
     result.push({
       id: "thought_level",
       name: "Thinking Level",
       category: "thought_level",
       type: "select",
       currentValue: level,
-      options: selectedFamily.thoughtLevels.map((lvl) => ({
+      options: orderedLevels.map((lvl) => ({
         value: lvl,
         name: THOUGHT_LEVEL_LABELS[lvl] ?? lvl,
       })),
@@ -658,6 +670,10 @@ export function mapLiveSelections(
             ...(inferOptionTone(role, item.value) ? { tone: inferOptionTone(role, item.value) } : {}),
           });
         }
+      }
+
+      if (role === "effort" && flatOptions.length > 1) {
+        flatOptions.sort((a, b) => thoughtLevelRank(a.value) - thoughtLevelRank(b.value));
       }
 
       selections.push({
@@ -726,12 +742,13 @@ export function buildPreSessionSelections(
     });
 
     if (selectedFamily.thoughtLevels.length > 0) {
+      const orderedLevels = sortThoughtLevels(selectedFamily.thoughtLevels);
       const requestedEffort =
         typeof draftSelections.thought_level === "string" ? draftSelections.thought_level : undefined;
       const chosenEffort =
-        requestedEffort && selectedFamily.thoughtLevels.includes(requestedEffort)
+        requestedEffort && orderedLevels.includes(requestedEffort)
           ? requestedEffort
-          : selectedFamily.defaultThoughtLevel ?? selectedFamily.thoughtLevels[0]!;
+          : selectedFamily.defaultThoughtLevel ?? orderedLevels[0]!;
 
       selections.push({
         id: "thought_level",
@@ -740,7 +757,7 @@ export function buildPreSessionSelections(
         label: "Thinking Level",
         placement: "primary",
         value: chosenEffort,
-        options: selectedFamily.thoughtLevels.map((lvl) => ({
+        options: orderedLevels.map((lvl) => ({
           value: lvl,
           label: THOUGHT_LEVEL_LABELS[lvl] ?? lvl,
         })),
