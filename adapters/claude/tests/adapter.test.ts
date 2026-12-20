@@ -132,6 +132,37 @@ describe('ClaudeAgentAdapter — sessions', () => {
     assert.ok(filtered.sessions.some((s) => s.id === 's-disk'));
   });
 
+  it('titles a listed session by its first prompt, not the latest one', async () => {
+    const h = await setup();
+    const born = Date.now() - 60_000;
+    await addDisk(h, {
+      id: 's-title',
+      cwd: h.cwd,
+      firstPrompt: 'Fix the login bug',
+      lastPrompt: 'thanks',
+      createdAt: born,
+      modified: born,
+      messages: [userMsg('u1', 'Fix the login bug'), assistantMsg('a1', 'done'), userMsg('u2', 'thanks'), assistantMsg('a2', 'np')],
+    });
+    const title = async () => (await h.adapter.getSession({ session_id: 's-title' }, ctx)).session;
+    assert.equal((await title()).title, 'Fix the login bug');
+
+    // Continued outside the adapter: Claude records a newer latest prompt, which must not rename the conversation.
+    const stored = h.fake.sessions.get('s-title')!;
+    stored.lastPrompt = 'one more thing';
+    stored.modified = born + 30_000;
+    await addDisk(h, { id: 's-rescan-1', cwd: h.cwd, messages: [] });
+    const continued = await title();
+    assert.equal(continued.title, 'Fix the login bug');
+    assert.equal(continued.updated_at, new Date(born + 30_000).toISOString());
+
+    // A custom or AI title still wins.
+    stored.title = 'Login fix';
+    stored.modified = born + 50_000;
+    await addDisk(h, { id: 's-rescan-2', cwd: h.cwd, messages: [] });
+    assert.equal((await title()).title, 'Login fix');
+  });
+
   it('rebuilds the timeline of a stored session', async () => {
     const h = await setup();
     await addDisk(h, { id: 's1', cwd: h.cwd, messages: [userMsg('u1', 'first'), assistantMsg('a1', 'one'), userMsg('u2', 'second'), assistantMsg('a2', 'two')] });
@@ -210,6 +241,42 @@ describe('ClaudeAgentAdapter — compaction', () => {
     assert.deepEqual(h.fake.renamed.map((r) => r.id).sort(), ['s-cont', 's-host']);
     await h.adapter.deleteSession({ session_id: 's-host' }, ctx);
     assert.deepEqual(h.fake.deleted.sort(), ['s-cont', 's-host']);
+  });
+
+  it('folds an untitled continuation by the latest prompt and keeps the first prompt as the title', async () => {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot });
+    const projectDir = path.join(configRoot, 'projects', '-project');
+    mkdirSync(projectDir, { recursive: true });
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({
+      id: 's-host',
+      cwd: h.cwd,
+      firstPrompt: 'first',
+      lastPrompt: 'latest',
+      createdAt,
+      modified: createdAt + 1_000,
+      messages: [userMsg('u1', 'first'), assistantMsg('a1', 'one')],
+    });
+    h.fake.addSession({
+      id: 's-cont',
+      cwd: h.cwd,
+      lastPrompt: 'latest',
+      createdAt: createdAt + 30_000,
+      modified: createdAt + 30_000,
+      messages: [userMsg('u2', 'This session is being continued from a previous conversation'), assistantMsg('a2', 'two')],
+    });
+    writeFileSync(
+      path.join(projectDir, 's-cont.jsonl'),
+      `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'This session is being continued from a previous conversation that ran out of context.' } })}\n`,
+    );
+    await h.adapter.getSession({ session_id: 's-host' }, ctx);
+
+    const all = await h.adapter.getSessions({ cwd: h.cwd }, ctx);
+    assert.deepEqual(all.sessions.map((s) => s.id), ['s-host']);
+    assert.equal(all.sessions[0]!.native_session_id, 's-cont');
+    assert.equal(all.sessions[0]!.title, 'first');
   });
 
   it('does not merge same-titled sessions that are not compaction continuations', async () => {

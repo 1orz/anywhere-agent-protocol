@@ -166,6 +166,8 @@ export interface StoredSession {
   createdAt?: number;
   /** First real user prompt; Claude omits it on a session that begins with a compaction summary. */
   firstPrompt?: string;
+  /** The latest user prompt, which Claude records after every turn and `listSessions` puts in `summary`. */
+  lastPrompt?: string;
   /** User-set session tag, as `listSessions` reports it. */
   tag?: string;
 }
@@ -206,7 +208,8 @@ export class FakeSdk {
     listSessions: async () =>
       [...this.sessions.values()].map((s) => ({
         sessionId: s.id,
-        summary: s.title ?? 'Untitled',
+        // As the SDK does: the custom (or AI) title, else the latest prompt, else the first one.
+        summary: s.title || s.lastPrompt || s.firstPrompt || 'Untitled',
         ...(s.title ? { customTitle: s.title } : {}),
         ...(s.firstPrompt !== undefined ? { firstPrompt: s.firstPrompt } : {}),
         ...(s.tag !== undefined ? { tag: s.tag } : {}),
