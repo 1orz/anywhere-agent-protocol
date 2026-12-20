@@ -1,3 +1,4 @@
+import type { HistoryWindow } from "./native/pages.js";
 import { acpReplayIndex, boundWatchSnapshot, loadingPreview } from "./native/local-history.js";
 import { modeSelection } from "./native/mode.js";
 import { families } from "./native/models.js";
@@ -405,6 +406,11 @@ interface ManagedSessionState {
   /** Set while `session/load` replays history so chunks build completed turns with preserved timestamps. */
   replaying: boolean;
   replayIndex?: ReturnType<typeof acpReplayIndex>;
+  historyWindow?: HistoryWindow;
+  /** Native diffs and checkpoints can arrive after replay. Index their owning turns. */
+  nativeTools?: Map<ID, ID>;
+  nativeBoundaries?: Map<ID, ID>;
+  lastNativeTurn?: ID;
   hydratingUpdatedAt: string | null;
   running: boolean;
   /** Request keys of in-flight `session/prompt` calls (steering supersedes the earlier prompt on the same turn). */
@@ -1959,6 +1965,10 @@ export class AgyAgentAdapter implements AapHandler {
       if (!item.stable_id) {
         this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, echoId));
         this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, stable_id: nativeId });
+        if (!this.acp && st.lastNativeTurn !== acc.turnId) {
+          if (st.lastNativeTurn) (st.nativeBoundaries ??= new Map()).set(nativeId, st.lastNativeTurn);
+          st.lastNativeTurn = acc.turnId;
+        }
       }
     }
     return true;
@@ -1999,6 +2009,10 @@ export class AgyAgentAdapter implements AapHandler {
     part: ContentPart,
     client?: string,
   ): void {
+    if (!this.acp && !slotId && nativeId && st.lastNativeTurn !== acc.turnId) {
+      if (st.lastNativeTurn) (st.nativeBoundaries ??= new Map()).set(nativeId, st.lastNativeTurn);
+      st.lastNativeTurn = acc.turnId;
+    }
     const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
     const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
     if (existing && existing.type === "user") {
@@ -2162,6 +2176,9 @@ export class AgyAgentAdapter implements AapHandler {
       acc.activeToolByToolCallId.set(patch.toolCallId, itemId);
       acc.itemCount += 1;
       acc.hasNonUser = true;
+    }
+    if (!this.acp && !slotId && (patch.kind === "edit" || patch.kind === "write")) {
+      (st.nativeTools ??= new Map()).set(patch.toolCallId, acc.turnId);
     }
     const item = mergeAgyToolCallIntoItem(existingTool, patch, seq);
     const isTodoTool = !slotId && (isAgyUpdateStepsTool(patch.name) || isAgyUpdateStepsTool(item.title));
@@ -2330,7 +2347,9 @@ export class AgyAgentAdapter implements AapHandler {
     }
 
     if (!st.activeTurn) {
-      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const next = this.engine.allocateTurnSeq(st.sessionId);
+      // Leave room for older pages. Their cursors are one-based user step indices.
+      const seq = next === 1 && st.historyWindow ? st.historyWindow.start + 1 : next;
       const turnId = `turn_${seq}`;
       const startedAt = st.replaying
         ? (st.hydratingUpdatedAt ?? new Date().toISOString())
@@ -2452,6 +2471,10 @@ export class AgyAgentAdapter implements AapHandler {
   protected async performHydration(st: ManagedSessionState): Promise<void> {
     const sessionId = st.sessionId;
     const preservedUpdatedAt = this.engine.getSession(sessionId).updated_at;
+    st.historyWindow = undefined;
+    st.nativeTools?.clear();
+    st.nativeBoundaries?.clear();
+    st.lastNativeTurn = undefined;
     st.replaying = true;
     st.hydratingUpdatedAt = preservedUpdatedAt;
     this.engine.setLoadState(sessionId, { state: "loading" });
@@ -2507,6 +2530,7 @@ export class AgyAgentAdapter implements AapHandler {
         throw mapped;
       }
       // Antigravity is holding the conversation (Desktop/IDE) or offline: render the on-disk transcript.
+      st.historyWindow = undefined;
       st.transcriptFallback = true;
       st.hydrated = true;
       st.resumed = false;
@@ -3689,10 +3713,12 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     this.flushPendingDeltas(st.sessionId);
-    return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
+    const snapshot = this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
     });
+    if (st.historyWindow) snapshot.has_more = true;
+    return snapshot;
   }
 
   async getTimeline(
@@ -3701,13 +3727,22 @@ export class AgyAgentAdapter implements AapHandler {
   ): Promise<TimelineSlice> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     this.flushPendingDeltas(st.sessionId, params.slot_id);
-    return this.engine.getTimeline({
+    const page = this.engine.getTimeline({
       session_id: st.sessionId,
       ...(params.slot_id !== undefined ? { slot_id: params.slot_id } : {}),
       ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
       ...(params.before_turn_seq !== undefined ? { before_turn_seq: params.before_turn_seq } : {}),
       max_turns: params.max_turns,
     });
+    const window = st.historyWindow;
+    if (!window || params.slot_id !== undefined || page.has_more) return page;
+    if (page.turns.length) return { ...page, has_more: true };
+    const before = Math.min(window.start, (params.before_turn_seq ?? window.start + 1) - 1);
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (!(worker.rpc instanceof NativeRuntime)) return page;
+    const earlier = await worker.rpc.earlier(st.sessionId, window, before, params.max_turns, ctx.signal);
+    if (st.historyWindow !== window) throw new AapError("epoch_mismatch", "Reloaded Antigravity history");
+    return { epoch: page.epoch, ...earlier };
   }
 
   async *watchSession(
@@ -3736,7 +3771,10 @@ export class AgyAgentAdapter implements AapHandler {
         ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
         ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
       })) {
-        yield event.type === "snapshot" ? { ...event, snapshot: boundWatchSnapshot(event.snapshot) } : event;
+        if (event.type === "snapshot") {
+          if (st.historyWindow) event.snapshot.has_more = true;
+          yield { ...event, snapshot: boundWatchSnapshot(event.snapshot) };
+        } else yield event;
       }
     } finally {
       stop?.();
@@ -4700,6 +4738,10 @@ export class AgyAgentAdapter implements AapHandler {
     if (method.startsWith("native/") && isRecord(params) && typeof params.sessionId === "string") {
       const st = this.managedSessions.get(params.sessionId);
       if (!st) return;
+      if (method === "native/window" && st.replaying && typeof params.start === "number" && typeof params.track === "string") {
+        st.historyWindow = { start: params.start, track: params.track };
+        return;
+      }
       if (method === "native/checklist") {
         const entries = parseAgyUpdateStepsInput(params.args);
         if (entries) this.upsertTodosChecklist(st, entries, { silent: st.replaying });
@@ -4712,22 +4754,18 @@ export class AgyAgentAdapter implements AapHandler {
       }
       if (method === "native/checkpoint") {
         this.flushPendingDeltas(st.sessionId);
-        const turns = this.engine.getTurns(st.sessionId);
-        const i = turns.findIndex(t => t.items.find(it => it.type === "user")?.stable_id === params.next);
-        const turn = turns[i - 1];
+        const id = typeof params.next === "string" && st.nativeBoundaries?.get(params.next);
+        const turn = id && this.engine.getTurn(st.sessionId, id);
         if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } }, { preserveUpdatedAt: true });
         return;
       }
       if (method === "native/tool_diff" && typeof params.toolCallId === "string" && isRecord(params.tool)) {
-        const turns = this.engine.getTurns(st.sessionId);
-        for (const turn of turns) {
-          const existing = turn.items.find(
-            (it) => it.type === "tool" && (it.id === params.toolCallId || it.stable_id === params.toolCallId),
-          );
-          if (!existing || existing.type !== "tool") continue;
+        const turnId = st.nativeTools?.get(params.toolCallId);
+        if (!turnId) return;
+        const existing = this.engine.getItem(st.sessionId, turnId, params.toolCallId);
+        if (existing?.type === "tool") {
           const merged = mergeAgyToolCallIntoItem(existing, params.tool as unknown as AgyToolCall, existing.seq);
-          this.engine.upsertItem(st.sessionId, turn.id, { ...merged, id: existing.id });
-          return;
+          this.engine.upsertItem(st.sessionId, turnId, { ...merged, id: existing.id });
         }
         return;
       }

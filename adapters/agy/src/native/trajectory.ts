@@ -95,6 +95,7 @@ export function message(id: string, blocks: AgyContentBlock[], model?: string) {
 }
 
 export interface Projection {
+  historyOnly?: boolean;
   media?: MediaCache;
   steps: Payload[];
   approvals: Map<number, AbortController>;
@@ -135,7 +136,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         const text = input.userResponse || (input.items ?? []).map((part: Payload) => {
           const name = part.item?.slashCommand?.info?.name;
           return name ? "/" + name + " " : part.text ?? "";
-        }).join("").trimEnd();
+        }).join("");
         if (text) user({ type: "text", text });
         for (const { item } of input.items ?? []) {
           const ref = item?.file ?? item?.directory ?? item?.fileLineRange;
@@ -215,7 +216,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
         });
       }
       const request = step.requestedInteraction;
-      if (waiting && request && !state.approvals.has(index)) {
+      if (!state.historyOnly && waiting && request && !state.approvals.has(index)) {
         const ctrl = new AbortController();
         state.approvals.set(index, ctrl);
         void respond(ask, id, tool, request, ctrl.signal).then(async interaction => {
@@ -237,6 +238,7 @@ export function projectSteps(id: string, view: RecordView, state: Projection, se
       }
     }
   }
+  if (state.historyOnly) return;
   if (indices && !view.idle && !indices.some(i => view.steps[i]?.metadata?.modelUsage)) {
     for (const i of indices) state.steps[i] = view.steps[i]!;
     return;

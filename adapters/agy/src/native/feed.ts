@@ -35,9 +35,9 @@ export async function* followSteps(server: Backend, id: string, initial: RecordV
         trajectoryVerbosity: "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI",
         ...(startIndex > 0
           ? {
-              initialStepsPageBounds: { startIndex, endIndex: Math.max(view.steps.length, startIndex) + 1000 },
-              initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
-              initialExecutorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
+              initialStepsPageBounds: { startIndex, endIndexExclusive: Math.max(view.steps.length, startIndex) + 1000 },
+              initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
+              initialExecutorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
             }
           : {}),
       };

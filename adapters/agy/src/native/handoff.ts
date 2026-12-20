@@ -54,9 +54,9 @@ async function readTailFromStream(
       conversationId: id,
       subscriberId: randomUUID(),
       trajectoryVerbosity: PROD_UI_VERBOSITY,
-      initialStepsPageBounds: { startIndex: offset, endIndex: totalSteps + 100 },
-      initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
-      initialExecutorMetadatasPageBounds: { startIndex: 0, endIndex: 1 },
+      initialStepsPageBounds: { startIndex: offset, endIndexExclusive: totalSteps + 100 },
+      initialGeneratorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
+      initialExecutorMetadatasPageBounds: { startIndex: 0, endIndexExclusive: 1 },
     }, combined)) {
       const update = frame.update;
       if (!update) continue;

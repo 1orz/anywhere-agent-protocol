@@ -1,3 +1,4 @@
+import { historyPage, type HistoryWindow } from "./pages.js";
 import { checklistArguments } from "./local-history.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { changeMode, nativePreset, policyFor, readMode } from "./mode.js";
@@ -561,6 +562,9 @@ export class NativeRuntime {
         state.diffs?.clear();
         state.previews = undefined;
         this.children.forget(id);
+        if (lease.view.startIndex) this.emit("native/window", {
+          sessionId: id, start: lease.view.startIndex, track: lease.view.track,
+        });
         await this.update(id, state, lease.backend, lease.view);
       } else { state.steps = lease.view.steps; state.wasRunning = !lease.view.idle; }
       if (!lease.view.idle && !state.active) {
@@ -571,6 +575,12 @@ export class NativeRuntime {
       return { ...setup(id, state.catalog), nativeMode, allowedModes, availableCommands, supportsRevert: lease.backend.supportsRevert !== false, active: !lease.view.idle, ...outcome(lease.view) };
     } finally { lease.release(lease.view); }
     });
+  }
+
+  async earlier(id: string, window: HistoryWindow, before: number, limit: number, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(before) || before <= 0 || before > window.start) return { turns: [], has_more: false };
+    return this.withForeground(() => this.handoff.inspect(async server =>
+      historyPage(server, id, window.track, before, limit, this.media, signal)));
   }
 
   async remove(id: string, signal?: AbortSignal, onlyEmpty = false) {

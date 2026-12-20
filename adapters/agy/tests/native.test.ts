@@ -1577,3 +1577,73 @@ test("completed history requests one cumulative diff per edited turn, even for a
     assert.deepEqual(snap.turns.map(t => t.items.filter(it => it.type === "tool" && it.diffs?.length).length), [1, 1]);
   });
 });
+
+test("native scrollback reads a bounded earlier page without changing the live tail or opening historical approvals", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const total = 5000;
+    const start = total - 1500;
+    const steps: Payload[] = Array.from({ length: total }, (_, i) => i % 2 ? response : prompt);
+    steps[start - 1] = { type: "CORTEX_STEP_TYPE_RUN_COMMAND", status: "CORTEX_STEP_STATUS_WAITING",
+      runCommand: { commandLine: "pwd" }, requestedInteraction: { permission: { actionDescription: "Run" } } };
+    const call = first.call.bind(first);
+    first.call = async (method, body, signal?: AbortSignal) => {
+      if (method === "GetConversationMetadata") return { ...(await call(method, body)), numSteps: total };
+      if (method === "GetCascadeTrajectorySteps") return { steps: steps.slice(body?.stepOffset) };
+      return call(method, body);
+    };
+    const requests: Payload[] = [];
+    let mode = "ok";
+    const server: Backend = first;
+    server.stream = async function* (method, body) {
+      assert.equal(method, "StreamAgentStateUpdates");
+      const bounds = body.initialStepsPageBounds;
+      requests.push(bounds);
+      const data = steps.slice(bounds.startIndex, bounds.endIndexExclusive);
+      if (mode === "lost") return;
+      yield { update: {
+        conversationId: "first", trajectoryId: mode === "wrong" ? "other" : first.track,
+        mainTrajectoryUpdate: { stepsUpdate: {
+          totalLength: total, indices: data.map((_, i) => bounds.startIndex + i + (mode === "shifted" ? 1 : 0)), steps: data,
+        } },
+      } };
+    };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snapshot = await adapter.getSnapshot({ ...sid, max_turns: 1000 }, {});
+    assert.equal(snapshot.turns[0]?.seq, start + 1);
+    assert.equal(snapshot.turns.length, 750);
+    assert.ok(snapshot.has_more);
+    const read = (before = start + 1, epoch = snapshot.epoch) =>
+      adapter.getTimeline({ ...sid, epoch, before_turn_seq: before, max_turns: 2 }, {});
+    const page = await read();
+    assert.deepEqual(requests, [{ startIndex: start - 768, endIndexExclusive: start }]);
+    assert.deepEqual(page.turns.map(t => t.seq), [start - 3, start - 1]);
+    assert.deepEqual((await read(page.turns[0]!.seq)).turns.map(t => t.seq), [start - 7, start - 5]);
+    assert.equal(page.turns[1]?.items[1]?.type, "tool");
+    assert.equal((await read(5)).has_more, false);
+    assert.deepEqual((await read(5)).turns.map(t => t.seq), [1, 3]);
+    await assert.rejects(read(start + 1, "old"), (e: { code?: string }) => e.code === "epoch_mismatch");
+    for (mode of ["shifted", "wrong", "lost"]) await assert.rejects(read(), /history changed/);
+    const after = await adapter.getSnapshot({ ...sid, max_turns: 1000 }, {});
+    assert.equal(after.turns.length, snapshot.turns.length);
+    assert.equal(after.epoch, snapshot.epoch);
+    assert.equal(after.interactions.length, 0);
+    assert.equal(first.calls.includes("HandleCascadeUserInteraction"), false);
+  });
+});
+
+test("Connect frame decoder accepts fragmented headers and large bodies, and rejects early EOF", async () => {
+  const payload = { text: "消息".repeat(65536) };
+  const data = frame(payload);
+  const end = frame({});
+  end[0] = 2;
+  async function* fragments() {
+    for (let i = 0; i < 5; ++i) yield data.subarray(i, i + 1);
+    for (let i = 5; i < data.length; i += 257) yield data.subarray(i, i + 257);
+    yield end;
+  }
+  const result = [];
+  for await (const item of decode(fragments())) result.push(item);
+  assert.deepEqual(result, [payload]);
+  await assert.rejects(decode((async function* () { yield data.subarray(0, 12); })()).next(), /interrupted/);
+});
