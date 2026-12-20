@@ -1,5 +1,6 @@
 import { inactive, rejectedSteer, validTurnId } from "./turn-state.js";
 import { userMessage } from "./desktop-items.js";
+import { MAX_TURNS_PAGE_SIZE, readThreadMetadataAndRecentTurns } from "./pagination.js";
 import { AapError, cap, type AapSessionEngine, type Turn, type TimelineItem, type SlotSummary, type SendResult } from "@anywhere-labs/aap";
 import type { CodexRpcLike } from "./rpc.js";
 
@@ -21,7 +22,8 @@ export class Children {
   constructor(private rpc: CodexRpcLike, private engine: AapSessionEngine,
     private project: (raw: any[], previous: Turn[]) => Turn[],
     private map: (raw: any, seq: number, done: boolean) => TimelineItem | null,
-    private cancelPending: (parent: string, thread: string, removed?: boolean) => void) {}
+    private cancelPending: (parent: string, thread: string, removed?: boolean) => void,
+    private paginationSupport?: { isUnsupported: () => boolean; markUnsupported: () => void }) {}
 
   find(threadId: string) {
     const child = this.children.get(threadId);
@@ -228,20 +230,56 @@ export class Children {
 
   private async refresh(child: Child, attach: boolean) {
     const { threadId, parent, slot } = child;
-    // Reading an idle history must not take the server's writer lock.
-    let result: any = await this.rpc.request("thread/read", { threadId, includeTurns: true });
-    this.recordParent(result.thread);
+    // Reading an idle history must not take the server's writer lock, and must stay bounded on paginated threads.
+    const head = await readThreadMetadataAndRecentTurns(this.rpc, threadId, {
+      maxTurns: MAX_TURNS_PAGE_SIZE,
+      turnsListUnsupported: this.paginationSupport?.isUnsupported(),
+      onTurnsListUnsupported: () => this.paginationSupport?.markUnsupported(),
+    });
+    let thread: any = head.thread;
+    let raw: any[] | undefined = head.turns;
+    this.recordParent(thread);
     if (this.find(threadId) !== child) throw new AapError("not_found", "Child ownership changed");
-    const status = result.thread?.turns?.at(-1)?.status;
+    const status = raw?.at(-1)?.status;
     if (!child.attached && this.owns(parent, threadId) && (attach || status === "inProgress" || status === "running")) {
       try {
-        result = await this.rpc.request("thread/resume", { threadId });
-        this.recordParent(result.thread);
+        const useInitialPage = !this.paginationSupport?.isUnsupported();
+        let resumed: any;
+        try {
+          resumed = await this.rpc.request("thread/resume", {
+            threadId,
+            ...(useInitialPage
+              ? {
+                  excludeTurns: true,
+                  initialTurnsPage: {
+                    limit: MAX_TURNS_PAGE_SIZE,
+                    sortDirection: "desc",
+                    itemsView: "full",
+                  },
+                }
+              : {}),
+          });
+        } catch (err) {
+          const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+          if (
+            !useInitialPage ||
+            (!msg.includes("initialturnspage") && !msg.includes("unknown field") && !msg.includes("-32602") && !msg.includes("invalid params"))
+          ) {
+            throw err;
+          }
+          resumed = await this.rpc.request("thread/resume", { threadId });
+        }
+        thread = resumed?.thread ?? thread;
+        this.recordParent(thread);
+        if (Array.isArray(resumed?.initialTurnsPage?.data)) {
+          raw = [...resumed.initialTurnsPage.data].reverse();
+        } else if (Array.isArray(resumed?.thread?.turns) && (resumed.thread.turns.length > 0 || !raw?.length)) {
+          raw = resumed.thread.turns;
+        }
         child.attached = true;
         child.readOnly = false;
       } catch { child.attached = false; child.readOnly = true; }
     }
-    const raw = result.thread?.turns;
     if (!Array.isArray(raw) || this.find(threadId) !== child) {
       child.attached = false;
       return;
@@ -250,7 +288,7 @@ export class Children {
     const previous = snap.kind === "timeline" ? snap.turns : [];
     const turns = this.project(raw, previous);
     const tail = turns.at(-1);
-    if (tail?.status === "running" && inactive(result.thread.status)) {
+    if (tail?.status === "running" && inactive(thread?.status)) {
       tail.status = "interrupted";
       tail.ended_at = new Date().toISOString();
     }

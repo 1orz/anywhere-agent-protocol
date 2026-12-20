@@ -1,4 +1,5 @@
 import type { CodexRpcLike } from "./rpc.js";
+import { readSourceTurnsForFork } from "./pagination.js";
 
 function interactive(item: any): boolean {
   return item?.type === "collabAgentToolCall" || item?.type === "subAgentActivity" ||
@@ -24,9 +25,13 @@ export class ForkHistory {
     if (typeof id === "string" && id && id !== this.sessionId) this.source ??= id;
   }
 
-  private index(turns: readonly any[]) {
+  private index(turns: readonly any[], headerOnly = false) {
     const ids = new Set<string>();
     for (const turn of turns) {
+      if ((headerOnly || turn?.itemsView === "notLoaded") && turn?.id) {
+        ids.add(turn.id);
+        continue;
+      }
       for (const item of turn.items ?? []) {
         if (!interactive(item)) continue;
         if (turn.id) ids.add(turn.id);
@@ -50,9 +55,9 @@ export class ForkHistory {
     }
     if (!this.reading) {
       const threadId = this.source;
-      this.reading = rpc.request<{ thread?: any }>("thread/read", { threadId, includeTurns: true })
-        .then(({ thread }) => {
-          if (thread?.id === threadId && Array.isArray(thread.turns) && thread.turns.length) this.index(thread.turns);
+      this.reading = readSourceTurnsForFork(rpc, threadId)
+        .then((res) => {
+          if (res && res.turns.length) this.index(res.turns, res.headerOnly);
         }).catch(() => {
           // A missing source must not prevent opening the fork. Retry on the next history refresh.
         }).finally(() => { this.reading = undefined; });

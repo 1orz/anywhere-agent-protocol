@@ -1,7 +1,8 @@
 import { createHmac } from "node:crypto";
 import WebSocket from "ws";
 import { AapError } from "@anywhere-labs/aap";
-import { CodexRpc, type CodexRpcLike, type NotificationHandler, type ServerRequestHandler } from "./rpc.js";
+import { DEFAULT_HYDRATE_TURNS } from "./pagination.js";
+import { CodexRpc, type CodexRpcLike, type CodexRpcRequestOptions, type NotificationHandler, type ServerRequestHandler } from "./rpc.js";
 
 export interface CodexBridgeEndpoint {
   port: number;
@@ -21,15 +22,16 @@ export async function connectBridge({ port, key }: CodexBridgeEndpoint): Promise
   }
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/aa/app-server`, {
-      handshakeTimeout: 2500, maxPayload: 32 << 20, perMessageDeflate: false,
+      handshakeTimeout: 2500, maxPayload: 64 << 20, perMessageDeflate: false,
     });
-    function fail() {
+    function fail(err?: unknown) {
       clearTimeout(timer);
       socket.terminate();
-      reject(new Error("Codex desktop unavailable or bridge authentication failed"));
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
+      reject(new Error(`Codex desktop unavailable or bridge authentication failed${detail}`));
     }
-    const timer = setTimeout(fail, 3000);
-    socket.on("error", fail).once("close", fail);
+    const timer = setTimeout(() => fail(), 3000);
+    socket.on("error", (err) => fail(err)).once("close", () => fail());
     socket.once("message", (data) => {
       try {
         const { nonce } = JSON.parse(data.toString());
@@ -39,12 +41,13 @@ export async function connectBridge({ port, key }: CodexBridgeEndpoint): Promise
           try {
             if (JSON.parse(reply.toString()).proof !== proof("server")) return fail();
             clearTimeout(timer);
-            socket.off("error", fail).off("close", fail);
+            socket.removeAllListeners("error");
+            socket.removeAllListeners("close");
             resolve(new CodexRpc({}, socket));
-          } catch { fail(); }
+          } catch (err) { fail(err); }
         });
         socket.send(proof("client"));
-      } catch { fail(); }
+      } catch (err) { fail(err); }
     });
   });
 }
@@ -183,7 +186,30 @@ export class DesktopRouter implements CodexRpcLike {
       do {
         const page: { data: string[]; nextCursor?: string } = await rpc.request("thread/loaded/list", { cursor });
         if (this.isClosed || this.owners.has(id)) return;
-        if (page.data.includes(id)) return this.acquire(rpc, id, { threadId: id });
+        if (page.data.includes(id)) {
+          try {
+            return await this.acquire(rpc, id, {
+              threadId: id,
+              excludeTurns: true,
+              initialTurnsPage: {
+                limit: DEFAULT_HYDRATE_TURNS,
+                sortDirection: "desc",
+                itemsView: "full",
+              },
+            });
+          } catch (err) {
+            const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+            if (
+              !msg.includes("initialturnspage") &&
+              !msg.includes("unknown field") &&
+              !msg.includes("-32602") &&
+              !msg.includes("invalid params")
+            ) {
+              throw err;
+            }
+            return this.acquire(rpc, id, { threadId: id });
+          }
+        }
         cursor = page.nextCursor;
       } while (cursor);
     })().finally(() => this.following.delete(id));
@@ -191,11 +217,11 @@ export class DesktopRouter implements CodexRpcLike {
     return running;
   }
 
-  private async acquire(rpc: CodexRpcLike, id: string, params: unknown) {
+  private async acquire(rpc: CodexRpcLike, id: string, params: unknown, options?: CodexRpcRequestOptions) {
     const previous = this.owners.get(id);
     this.owners.set(id, rpc);
     try {
-      const result = await rpc.request("thread/resume", params);
+      const result = await rpc.request("thread/resume", params, options);
       if (rpc.isClosed || this.owners.get(id) !== rpc) throw new Error("Codex thread disconnected during resume");
       return result;
     } catch (err) {
@@ -207,30 +233,36 @@ export class DesktopRouter implements CodexRpcLike {
     }
   }
 
-  async request<T>(method: string, params?: unknown): Promise<T> {
+  async request<T>(method: string, params?: unknown, options?: CodexRpcRequestOptions): Promise<T> {
     if (this.isClosed) throw new Error("Codex adapter closed");
+    if (options?.signal?.aborted) {
+      throw new AapError("cancelled", `Codex RPC "${method}" was cancelled`, { retryable: true });
+    }
     if (method === "initialize") this.init = params;
     const id = threadId(params);
     this.pending++;
     try {
       if (id) await this.following.get(id)?.catch(() => undefined);
+      if (options?.signal?.aborted) {
+        throw new AapError("cancelled", `Codex RPC "${method}" was cancelled`, { retryable: true });
+      }
       const owner = id && this.owners.get(id);
       const rpc = owner || await this.get("desktop") || await this.get("managed");
       if (!rpc || this.isClosed) throw new AapError("internal", "No Codex server available");
       if (method === "initialize") return {} as T;
       if (method === "thread/resume" && id) {
-        try { return await this.acquire(rpc, id, params) as T; }
+        try { return await this.acquire(rpc, id, params, options) as T; }
         catch (err) {
           if (!this.hooks.locked(err)) throw err;
           const other = await this.get(rpc === this.connections.get("desktop") ? "managed" : "desktop");
           if (!other || rpc === other) throw err;
-          return await this.acquire(other, id, params) as T;
+          return await this.acquire(other, id, params, options) as T;
         }
       }
       if (id && method.startsWith("turn/") && !owner) {
         throw new AapError("busy", "Reconnect to the thread before sending a turn");
       }
-      const result = await rpc.request<T>(method, params);
+      const result = await rpc.request<T>(method, params, options);
       if (method === "thread/start" || method === "thread/fork") {
         const created = (result as { thread?: { id?: string } }).thread?.id;
         if (created && !rpc.isClosed) this.owners.set(created, rpc);
@@ -238,7 +270,9 @@ export class DesktopRouter implements CodexRpcLike {
       return result;
     } finally {
       this.pending--;
-      if (!this.idle || (method !== "thread/read" && method !== "thread/list")) this.releaseLater();
+      if (!this.idle || (method !== "thread/read" && method !== "thread/list" && method !== "thread/turns/list")) {
+        this.releaseLater();
+      }
     }
   }
 }

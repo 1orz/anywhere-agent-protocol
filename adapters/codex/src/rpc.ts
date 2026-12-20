@@ -9,6 +9,9 @@ export type RpcId = number | string;
 /** Finish an outstanding handler without sending a second response after serverRequest/resolved. */
 export const REQUEST_RESOLVED = Symbol("serverRequest/resolved");
 
+/** Default per-request ceiling so a stalled or oversized Codex app-server reply never hangs indefinitely. */
+export const DEFAULT_CODEX_RPC_TIMEOUT_MS = 45_000;
+
 export interface RpcErrorObject {
   code: number;
   message: string;
@@ -27,6 +30,12 @@ export class CodexRpcError extends Error {
   }
 }
 
+export interface CodexRpcRequestOptions {
+  signal?: AbortSignal;
+  /** Override per-request timeout in ms (`0` or `Infinity` disables the timeout). */
+  timeoutMs?: number;
+}
+
 export type NotificationHandler = (method: string, params: unknown) => void;
 export type ServerRequestHandler = (method: string, params: unknown, id: RpcId) => Promise<unknown>;
 
@@ -36,7 +45,7 @@ export interface CodexRpcLike {
   onNotification(handler: NotificationHandler): () => void;
   onClose(callback: (reason: string) => void): void;
   setServerRequestHandler(handler: ServerRequestHandler): void;
-  request<T = unknown>(method: string, params?: unknown): Promise<T>;
+  request<T = unknown>(method: string, params?: unknown, options?: CodexRpcRequestOptions): Promise<T>;
   notify(method: string, params?: unknown): void;
   close(): void;
 }
@@ -47,15 +56,39 @@ export interface CodexRpcOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   onStderr?: (line: string) => void;
+  /** Default timeout in ms for `request()` calls (defaults to `DEFAULT_CODEX_RPC_TIMEOUT_MS`). */
+  requestTimeoutMs?: number;
 }
 
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+  cleanup: () => void;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Best-effort extraction of the leading `"id"` field from a malformed JSON-RPC response line so the
+ * corresponding pending caller fails fast with an explicit error instead of hanging until timeout.
+ */
+function extractMalformedResponseId(text: string): RpcId | undefined {
+  const head = text.slice(0, 256);
+  const match = /^\{\s*(?:"jsonrpc"\s*:\s*"[^"]*"\s*,\s*)?"id"\s*:\s*(\d+|"(?:[^"\\]|\\.)*")/.exec(head);
+  if (!match) return undefined;
+  const raw = match[1]!;
+  try {
+    if (raw.startsWith("\"")) {
+      const parsed = JSON.parse(raw);
+      return typeof parsed === "string" ? parsed : undefined;
+    }
+    const num = Number(raw);
+    return Number.isSafeInteger(num) ? num : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Newline-delimited JSON-RPC over the stdio of `codex app-server` (messages carry no `jsonrpc` field). */
@@ -67,12 +100,22 @@ export class CodexRpc implements CodexRpcLike {
   private readonly closeCallbacks = new Set<(reason: string) => void>();
   private serverRequestHandler: ServerRequestHandler | null = null;
   private readonly child?: ChildProcess;
+  private readonly onStderr?: (line: string) => void;
+  private readonly defaultTimeoutMs: number;
 
   constructor(options: CodexRpcOptions = {}, private readonly socket?: WebSocket) {
+    this.onStderr = options.onStderr;
+    this.defaultTimeoutMs = options.requestTimeoutMs ?? DEFAULT_CODEX_RPC_TIMEOUT_MS;
     if (socket) {
       socket.on("message", (data) => this.onLine(data.toString()));
-      socket.on("error", () => this.shutdown("Desktop transport failed"));
-      socket.on("close", () => this.shutdown("Desktop disconnected"));
+      socket.on("error", (err) => {
+        const msg = err instanceof Error && err.message ? err.message : "unknown error";
+        this.shutdown(`Desktop transport failed: ${msg}`);
+      });
+      socket.on("close", (code, reason) => {
+        const detail = reason?.length ? reason.toString() : "";
+        this.shutdown(detail ? `Desktop disconnected (${code}): ${detail}` : `Desktop disconnected (${code})`);
+      });
       return;
     }
     const env = sanitizeChildEnv(process.env, options.env);
@@ -108,11 +151,60 @@ export class CodexRpc implements CodexRpcLike {
     this.serverRequestHandler = handler;
   }
 
-  request<T = unknown>(method: string, params?: unknown): Promise<T> {
+  request<T = unknown>(method: string, params?: unknown, options?: CodexRpcRequestOptions): Promise<T> {
     if (this.closed) return Promise.reject(new AapError("internal", "The Codex app-server is not running", { retryable: true }));
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      return Promise.reject(new AapError("cancelled", `Codex RPC "${method}" was cancelled`, { retryable: true }));
+    }
     const id = this.nextId++;
+    const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const onAbort = () => {
+        const waiter = this.pending.get(id);
+        if (!waiter) return;
+        this.pending.delete(id);
+        waiter.cleanup();
+        waiter.reject(new AapError("cancelled", `Codex RPC "${method}" was cancelled`, { retryable: true }));
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        const deadline = Date.now() + timeoutMs;
+        const arm = (delayMs: number) => {
+          timer = setTimeout(() => {
+            const remaining = deadline - Date.now();
+            if (remaining > 0) {
+              arm(remaining);
+              return;
+            }
+            const waiter = this.pending.get(id);
+            if (!waiter) return;
+            this.pending.delete(id);
+            waiter.cleanup();
+            waiter.reject(
+              new AapError("internal", `Codex RPC "${method}" timed out after ${timeoutMs}ms`, {
+                retryable: true,
+                details: { reason: "timeout", method, timeout_ms: timeoutMs },
+              }),
+            );
+          }, delayMs);
+          timer.unref?.();
+        };
+        arm(timeoutMs);
+      }
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, cleanup });
       this.write({ id, method, ...(params === undefined ? {} : { params }) });
     });
   }
@@ -131,7 +223,7 @@ export class CodexRpc implements CodexRpcLike {
     if (this.closed) return;
     if (this.socket) {
       this.socket.send(JSON.stringify(message), (err) => {
-        if (err) this.shutdown("Desktop delivery could not be confirmed");
+        if (err) this.shutdown(`Desktop delivery could not be confirmed: ${err.message}`);
       });
       return;
     }
@@ -144,7 +236,24 @@ export class CodexRpc implements CodexRpcLike {
     let msg: unknown;
     try {
       msg = JSON.parse(text);
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.onStderr?.(`[codex-rpc] Failed to parse JSON-RPC message (${text.length} chars): ${detail}`);
+      const failedId = extractMalformedResponseId(text);
+      if (failedId !== undefined) {
+        const waiter = this.pending.get(failedId);
+        if (waiter) {
+          this.pending.delete(failedId);
+          waiter.cleanup();
+          waiter.reject(
+            new AapError(
+              "internal",
+              `Failed to parse Codex JSON-RPC response for request ${String(failedId)} (${text.length} chars): ${detail}`,
+              { retryable: true },
+            ),
+          );
+        }
+      }
       return;
     }
     if (!isRecord(msg)) return;
@@ -156,6 +265,7 @@ export class CodexRpc implements CodexRpcLike {
       const waiter = this.pending.get(id);
       if (!waiter) return;
       this.pending.delete(id);
+      waiter.cleanup();
       if (isRecord(msg.error)) waiter.reject(new CodexRpcError(msg.error as unknown as RpcErrorObject));
       else waiter.resolve(msg.result);
     } else if (method) {
@@ -187,7 +297,10 @@ export class CodexRpc implements CodexRpcLike {
     if (this.closed) return;
     this.closed = true;
     const err = new AapError("internal", reason, { retryable: true });
-    for (const waiter of this.pending.values()) waiter.reject(err);
+    for (const waiter of this.pending.values()) {
+      waiter.cleanup();
+      waiter.reject(err);
+    }
     this.pending.clear();
     for (const callback of [...this.closeCallbacks]) callback(reason);
   }

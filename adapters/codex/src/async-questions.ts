@@ -138,6 +138,15 @@ export class AsyncQuestions {
     this.restore(turns);
   }
 
+  /** Removes pending async questions belonging to reverted turns without re-reading full history. */
+  dropForTurns(removedTurnIds: ReadonlySet<string>): void {
+    for (const form of this.engine.getInteractions(this.sessionId)) {
+      if (this.owns(form.id) && (!form.turn_id || removedTurnIds.has(form.turn_id))) {
+        this.engine.closeInteraction(this.sessionId, form.id);
+      }
+    }
+  }
+
   private show(form: Interaction, replay = false): void {
     if (this.history?.inheritedItem(form.turn_id, form.item_id, replay)) return;
     if (this.closed.has(form.id) || this.engine.getInteraction(this.sessionId, form.id)) return;
